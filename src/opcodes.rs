@@ -315,6 +315,27 @@ opcodes! {
     GETSOFTTIMER = 2190 => "getsofttimer";
     CAM_FORCEANGLE = 2191 => "cam_forceangle";
     SOUND_VORBIS = 2192 => "sound_vorbis";
+    // 647 (2011): the Grand Exchange. The reads take the client's own names
+    // (its clientscript commands 3903-3913); buy, sell, abort, the guide
+    // price and the history are this compiler's, as no source names them.
+    STOCKMARKET_BUY = 2193 => "stockmarket_buy";
+    STOCKMARKET_SELL = 2194 => "stockmarket_sell";
+    STOCKMARKET_ABORT = 2195 => "stockmarket_abort";
+    STOCKMARKET_GETOFFERTYPE = 2196 => "stockmarket_getoffertype";
+    STOCKMARKET_GETOFFERITEM = 2197 => "stockmarket_getofferitem";
+    STOCKMARKET_GETOFFERPRICE = 2198 => "stockmarket_getofferprice";
+    STOCKMARKET_GETOFFERCOUNT = 2199 => "stockmarket_getoffercount";
+    STOCKMARKET_GETOFFERCOMPLETEDCOUNT = 2200 => "stockmarket_getoffercompletedcount";
+    STOCKMARKET_GETOFFERCOMPLETEDGOLD = 2201 => "stockmarket_getoffercompletedgold";
+    STOCKMARKET_ISOFFEREMPTY = 2202 => "stockmarket_isofferempty";
+    STOCKMARKET_ISOFFERSTABLE = 2203 => "stockmarket_isofferstable";
+    STOCKMARKET_ISOFFERADDING = 2204 => "stockmarket_isofferadding";
+    STOCKMARKET_ISOFFERFINISHED = 2205 => "stockmarket_isofferfinished";
+    STOCKMARKET_GUIDEPRICE = 2206 => "stockmarket_guideprice";
+    STOCKMARKET_GETHISTORYTYPE = 2207 => "stockmarket_gethistorytype";
+    STOCKMARKET_GETHISTORYITEM = 2208 => "stockmarket_gethistoryitem";
+    STOCKMARKET_GETHISTORYCOUNT = 2209 => "stockmarket_gethistorycount";
+    STOCKMARKET_GETHISTORYGOLD = 2210 => "stockmarket_gethistorygold";
 
     // Npc
     NPC_ADD = 2500 => "npc_add";
