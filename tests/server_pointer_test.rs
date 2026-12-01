@@ -45,6 +45,11 @@ fn project(check_pointers: bool) -> Project {
         ("p_objdialog", vec![], vec![]),
         ("p_hsldialog", vec![], vec![]),
         ("last_coord", vec![], vec![Coord]),
+        ("stockmarket_buy", vec![Int, Obj, Int, Int], vec![]),
+        ("stockmarket_abort", vec![Int], vec![]),
+        ("stockmarket_isofferstable", vec![Int], vec![Boolean]),
+        ("stockmarket_gethistorygold", vec![Int], vec![Int]),
+        ("stockmarket_guideprice", vec![Obj], vec![Int]),
     ];
     for (opcode, (name, params, returns)) in commands.into_iter().enumerate() {
         registry.register_command(name.into(), 1000 + opcode as i32, params, returns);
@@ -138,6 +143,32 @@ fn entity_commands_require_the_selected_player() {
             );
         }
     }
+}
+
+/// The Grand Exchange's commands act on a player's own offers and history; its
+/// guide price is the world's.
+#[test]
+fn stockmarket_commands_require_the_selected_player_but_not_the_guide_price() {
+    for command in [
+        "stockmarket_buy(0, weapon, 1, 100)",
+        "stockmarket_abort(0)",
+        "def_boolean $b = stockmarket_isofferstable(0)",
+        "def_int $i = stockmarket_gethistorygold(0)",
+    ] {
+        for dot in ["", "."] {
+            let command = command.replacen("stockmarket", &format!("{dot}stockmarket"), 1);
+            let text = format!("[ai_timer,_]\n{command};\n");
+            let warnings = pointer_warnings(&text);
+            assert!(
+                warnings
+                    .iter()
+                    .any(|warning| warning.contains(&format!("{dot}active_player"))),
+                "{text}: {warnings:?}"
+            );
+        }
+    }
+    let warnings = pointer_warnings("[ai_timer,_]\ndef_int $i = stockmarket_guideprice(weapon);\n");
+    assert!(warnings.is_empty(), "{warnings:?}");
 }
 
 #[test]
