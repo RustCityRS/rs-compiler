@@ -9,8 +9,6 @@
 </pre>
 </div>
 
-----
-
 # RuneScape Compiler (runec)
 
 `runec` compiles RuneScript (`.rs2`) for the server and ClientScript (`.cs2`)
