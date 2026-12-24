@@ -22,7 +22,7 @@ The examples assume `runec` is installed and on your `PATH`. Run commands from
 your project's root directory and adjust the source, pack and output paths to
 match your project.
 
-## Content
+## Contents
 
 - [Project layout](https://github.com/RustCityRS/rs-compiler/wiki/Project-layout)
 - [Compile server scripts](https://github.com/RustCityRS/rs-compiler/wiki/Compile-server-scripts)
