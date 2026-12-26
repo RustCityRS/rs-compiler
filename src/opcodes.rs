@@ -392,6 +392,7 @@ opcodes! {
     NPC_QUEUEVARARG = 2551 => "npc_queuevararg";
     NPC_RUN = 2552 => "npc_run";
     NPC_GETMULTINPC = 2553 => "npc_getmultinpc";
+    NPC_TELEJUMP = 2554 => "npc_telejump";
 
     // Loc
     LOC_ADD = 3000 => "loc_add";

@@ -2459,16 +2459,9 @@ fn build_command_pointers() -> HashMap<String, PointerHolder> {
         &[],
         false,
     );
-    add(
-        "npc_tele",
-        &[ActiveNpc],
-        &[],
-        &[],
-        &[ActiveNpc2],
-        &[],
-        &[],
-        false,
-    );
+    for name in ["npc_tele", "npc_telejump"] {
+        add(name, &[ActiveNpc], &[], &[], &[ActiveNpc2], &[], &[], false);
+    }
     add(
         "npc_type",
         &[ActiveNpc],
