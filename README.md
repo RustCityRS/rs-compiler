@@ -30,3 +30,4 @@ match your project.
 - [Hooks and client callbacks](https://github.com/RustCityRS/rs-compiler/wiki/Hooks-and-client-callbacks)
 - [Editor setup](https://github.com/RustCityRS/rs-compiler/wiki/Editor-setup)
 - [Rust integrations](https://github.com/RustCityRS/rs-compiler/wiki/Rust-integrations)
+- [Super instructions](https://github.com/RustCityRS/rs-compiler/wiki/Super-Instructions)

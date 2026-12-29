@@ -1,16 +1,17 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::Path;
 
 use crate::bytecode::{CompiledScript, Instruction, Opcode, Operand};
-use crate::opcodes::is_large_operand;
+use crate::opcodes::{self, is_large_operand};
 use crate::types::Type;
 
 // ── CS2 Neptune binary format constants ────────────────────────────────────
 
 /// Compiler version written into the script.dat header.
-const COMPILER_VERSION: i32 = 27;
+const COMPILER_VERSION: i32 = 28;
 
 /// Map a `Type` to its CS2 type-char byte (as used in ScriptVarType.ts).
 fn type_to_char(t: Type) -> u8 {
@@ -72,320 +73,192 @@ fn encode_rs2_string(s: &str) -> Vec<u8> {
 
 // ── Script binary encoder ───────────────────────────────────────────────────
 
-/// Encode a single compiled script to the CS2 Neptune binary format.
+struct ServerInstruction {
+    opcode: u16,
+    constant: Option<i32>,
+    operand: Operand,
+}
+
+impl ServerInstruction {
+    fn single(opcode: Opcode, operand: Operand) -> Self {
+        Self {
+            opcode: opcode as u16,
+            constant: None,
+            operand,
+        }
+    }
+
+    fn fuse(value: i32, next: &Instruction) -> Option<Self> {
+        let opcode = match (&next.opcode, &next.operand) {
+            (Opcode::PushConstantInt, Operand::Int(_)) => opcodes::PUSH_CONSTANT_INT_PAIR,
+            (Opcode::PopIntLocal, Operand::Int(_)) => opcodes::SET_INT_LOCAL,
+            (Opcode::BranchNot, Operand::JumpTarget(_)) => opcodes::BRANCH_NOT_CONSTANT,
+            (Opcode::BranchEquals, Operand::JumpTarget(_)) => opcodes::BRANCH_EQUALS_CONSTANT,
+            (Opcode::BranchLessThan, Operand::JumpTarget(_)) => opcodes::BRANCH_LESS_THAN_CONSTANT,
+            (Opcode::BranchGreaterThan, Operand::JumpTarget(_)) => {
+                opcodes::BRANCH_GREATER_THAN_CONSTANT
+            }
+            (Opcode::BranchLessThanOrEquals, Operand::JumpTarget(_)) => {
+                opcodes::BRANCH_LESS_THAN_OR_EQUALS_CONSTANT
+            }
+            (Opcode::BranchGreaterThanOrEquals, Operand::JumpTarget(_)) => {
+                opcodes::BRANCH_GREATER_THAN_OR_EQUALS_CONSTANT
+            }
+            _ => return None,
+        };
+        Some(Self {
+            opcode,
+            constant: Some(value),
+            operand: next.operand.clone(),
+        })
+    }
+
+    fn invert_branch(&mut self, target: usize) -> bool {
+        self.opcode = match self.opcode {
+            opcodes::BRANCH_EQUALS => opcodes::BRANCH_NOT,
+            opcodes::BRANCH_NOT => opcodes::BRANCH_EQUALS,
+            opcodes::BRANCH_LESS_THAN => opcodes::BRANCH_GREATER_THAN_OR_EQUALS,
+            opcodes::BRANCH_GREATER_THAN_OR_EQUALS => opcodes::BRANCH_LESS_THAN,
+            opcodes::BRANCH_GREATER_THAN => opcodes::BRANCH_LESS_THAN_OR_EQUALS,
+            opcodes::BRANCH_LESS_THAN_OR_EQUALS => opcodes::BRANCH_GREATER_THAN,
+            opcodes::BRANCH_EQUALS_CONSTANT => opcodes::BRANCH_NOT_CONSTANT,
+            opcodes::BRANCH_NOT_CONSTANT => opcodes::BRANCH_EQUALS_CONSTANT,
+            opcodes::BRANCH_LESS_THAN_CONSTANT => opcodes::BRANCH_GREATER_THAN_OR_EQUALS_CONSTANT,
+            opcodes::BRANCH_GREATER_THAN_OR_EQUALS_CONSTANT => opcodes::BRANCH_LESS_THAN_CONSTANT,
+            opcodes::BRANCH_GREATER_THAN_CONSTANT => opcodes::BRANCH_LESS_THAN_OR_EQUALS_CONSTANT,
+            opcodes::BRANCH_LESS_THAN_OR_EQUALS_CONSTANT => opcodes::BRANCH_GREATER_THAN_CONSTANT,
+            _ => return false,
+        };
+        self.operand = Operand::JumpTarget(target);
+        true
+    }
+}
+
+fn join_literals(instructions: &[ServerInstruction], strings: &[Cow<'_, str>]) -> Option<String> {
+    let mut joined = String::new();
+    for instr in instructions {
+        let (opcodes::PUSH_CONSTANT_STRING, Operand::Str(index)) = (instr.opcode, &instr.operand)
+        else {
+            return None;
+        };
+        joined.push_str(&strings[*index as usize]);
+    }
+    Some(joined)
+}
+
+fn jump_targets(script: &CompiledScript) -> Vec<bool> {
+    let mut targets = vec![false; script.instructions.len() + 1];
+    for instr in &script.instructions {
+        if let Operand::JumpTarget(target) = instr.operand {
+            targets[target] = true;
+        }
+    }
+    for &(_, target) in script.switch_tables.iter().flatten() {
+        targets[target] = true;
+    }
+    targets
+}
+
+/// Encode a single script for the server, resolving all PCs after instruction selection.
 ///
-/// Layout:
 /// ```text
 ///   [header]  scriptName\0 + sourceFilePath\0 + lookupKey(i32) +
 ///             paramTypeCount(u8) + paramTypes(u8[]) +
 ///             lineTableLen(u16) + lineTable(pc+line pairs)
-///   [instrs]  per-instruction: opcode(u16) + operand (variable)
-///   [trailer] _instructions(i32) + intLocals(u16) + strLocals(u16) +
+///   [instrs]  opcode(u16) + operand (byte, i32, two i32s, or terminated string)
+///   [trailer] instructions(i32) + intLocals(u16) + strLocals(u16) +
 ///             intArgs(u16) + strArgs(u16) + switches(u8) + tables...
 ///   [last2]   trailerLen(u16)
 /// ```
 pub fn encode_script(script: &CompiledScript) -> Vec<u8> {
-    if script.instructions.iter().any(|instruction| {
-        matches!(
-            instruction.opcode,
-            Opcode::BranchIfTrue | Opcode::BranchIfFalse
-        )
-    }) {
-        let mut lowered = script.clone();
-        let mut positions = Vec::with_capacity(script.instructions.len() + 1);
-        lowered.instructions.clear();
-        for instruction in &script.instructions {
-            positions.push(lowered.instructions.len());
-            if matches!(
-                instruction.opcode,
-                Opcode::BranchIfTrue | Opcode::BranchIfFalse
-            ) {
-                lowered.instructions.push(Instruction::push_int(i32::from(
-                    instruction.opcode == Opcode::BranchIfTrue,
-                )));
-                lowered.instructions.push(Instruction::new(
-                    Opcode::BranchEquals,
-                    instruction.operand.clone(),
-                ));
-            } else {
-                lowered.instructions.push(instruction.clone());
-            }
-        }
-        positions.push(lowered.instructions.len());
-        for instruction in &mut lowered.instructions {
-            if let Operand::JumpTarget(target) = &mut instruction.operand {
-                *target = positions[*target];
-            }
-        }
-        for table in &mut lowered.switch_tables {
-            for (_, target) in table.iter_mut() {
-                *target = positions[*target];
-            }
-        }
-        return encode_script(&lowered);
-    }
-    // ── collect switch tables and assign indices ────────────────────────────
-    // We scan instructions for SwitchTable operands, extract them, and
-    // replace their operands with the table index.
-    let mut switch_tables: Vec<Vec<(i32, i32)>> = Vec::new(); // (key, relative_offset)
-    // We'll build the final instruction list with resolved operands.
-    // Each entry: (effective_opcode: u16, resolved_operand)
-    enum ResolvedOp {
-        None,
-        Small(u8),
-        Large(i32),
-        Str(Box<str>),
-    }
-    struct FlatInstr {
-        opcode: u16,
-        op: ResolvedOp,
-    }
+    let targets = jump_targets(script);
+    let mut instructions: Vec<ServerInstruction> = Vec::with_capacity(script.instructions.len());
+    let mut strings: Vec<_> = script
+        .strings
+        .iter()
+        .map(|s| Cow::Borrowed(s.as_ref()))
+        .collect();
+    let mut positions = Vec::with_capacity(script.instructions.len() + 1);
+    let mut line_table: Vec<(i32, i32)> = Vec::new();
 
-    // First pass: build flat instruction list, collect switch tables.
-    // Jump targets are stored as absolute indices in Operand::JumpTarget;
-    // we convert them to relative offsets later.
-    let n = script.instructions.len();
-    let mut flat: Vec<FlatInstr> = Vec::with_capacity(n);
-    let mut switch_tbl_idxs: Vec<Option<usize>> = Vec::new(); // per-instruction switch table idx
-    // Line number table: (flat_idx_of_sentinel, line_number)
-    // After orig_to_final is built, flat_idx resolves to the PC of the next real instruction.
-    let mut raw_line_entries: Vec<(usize, i32)> = Vec::new();
-
-    for instr in &script.instructions {
-        // For Command instructions, the "real" opcode is stored in the operand;
-        // we extract it here and will write 0 as the operand value.
-        let is_command = instr.opcode == Opcode::Command;
-
-        // For Command instructions, the actual engine opcode is stored in the
-        // lower 16 bits of the Int operand, and the small operand byte (0 or 1
-        // for primary/secondary active-entity selection) is stored in bits 16-23.
-        let mut cmd_small_operand: u8 = 0;
-        let eff_opcode: u16 = match instr.opcode {
-            Opcode::Command => {
-                match &instr.operand {
-                    Operand::Int(v) => {
-                        cmd_small_operand = ((*v >> 16) & 0xFF) as u8;
-                        (*v & 0xFFFF) as u16
-                    }
-                    Operand::Str(idx) => {
-                        // Unknown command referenced by name – skip with 0
-                        let _ = idx;
-                        0
-                    }
-                    _ => 0,
-                }
-            }
-            Opcode::LineNumber => {
-                // Metadata – record line number and skip (add sentinel to filter).
-                let line = match &instr.operand {
-                    Operand::Int(v) => *v,
-                    _ => 0,
-                };
-                raw_line_entries.push((flat.len(), line));
-                switch_tbl_idxs.push(None);
-                flat.push(FlatInstr {
-                    opcode: 0xFFFF,
-                    op: ResolvedOp::None,
-                }); // sentinel to remove
+    // Never combine across an entry point or a source-line change.
+    let mut block_start = 0;
+    for (index, instr) in script.instructions.iter().enumerate() {
+        let pc = instructions.len();
+        positions.push(pc);
+        if targets[index] {
+            block_start = pc;
+        }
+        if instr.opcode == Opcode::LineNumber {
+            let Operand::Int(line) = instr.operand else {
                 continue;
+            };
+            match line_table.last_mut() {
+                Some((last_pc, last_line)) if *last_pc == pc as i32 => *last_line = line,
+                Some((_, last_line)) if *last_line == line => continue,
+                _ => line_table.push((pc as i32, line)),
             }
-            op => op as u16,
-        };
-
-        // Command instructions: the operand byte encodes which active entity
-        // to use (0 = primary, 1 = secondary/dot-prefix form).
-        if is_command {
-            switch_tbl_idxs.push(None);
-            flat.push(FlatInstr {
-                opcode: eff_opcode,
-                op: ResolvedOp::Small(cmd_small_operand),
-            });
+            block_start = pc;
             continue;
         }
 
-        let resolved = match &instr.operand {
-            Operand::None => {
-                // No-operand instructions still need a byte written (0) if small.
-                if is_large_operand(eff_opcode) {
-                    ResolvedOp::Large(0)
-                } else {
-                    ResolvedOp::Small(0)
-                }
-            }
-            Operand::Int(v) => {
-                if eff_opcode == 3 {
-                    // PUSH_CONSTANT_STRING uses string operand; Int is a fallback
-                    ResolvedOp::Large(*v)
-                } else if is_large_operand(eff_opcode) {
-                    ResolvedOp::Large(*v)
-                } else {
-                    ResolvedOp::Small(*v as u8)
-                }
-            }
-            Operand::Long(v) => {
-                // Long literal: 4-byte high + 4-byte low encoded as two push instructions.
-                // For now, emit high 32-bits (this is rarely used in 2004scape).
-                ResolvedOp::Large(*v as i32)
-            }
-            Operand::Str(idx) => ResolvedOp::Str(script.strings[*idx as usize].clone()),
-            Operand::JumpTarget(target) => {
-                // Will be resolved to relative offset in second pass.
-                ResolvedOp::Large(*target as i32) // placeholder – absolute index
-            }
-            Operand::SwitchTable(idx) => {
-                // The table lives in the script's pool; the operand is its index.
-                let table = &script.switch_tables[*idx as usize];
-                // Assign a table index and store the table.
-                let tbl_idx = switch_tables.len();
-                // We'll fill in relative offsets in the second pass.
-                // For now, store the table with absolute targets.
-                let raw: Vec<(i32, i32)> = table
-                    .iter()
-                    .map(|(k, abs_target)| (*k, *abs_target as i32))
-                    .collect();
-                switch_tables.push(raw);
-                switch_tbl_idxs.push(Some(tbl_idx));
-                flat.push(FlatInstr {
-                    opcode: eff_opcode,
-                    op: ResolvedOp::Large(tbl_idx as i32),
-                });
+        if let (Opcode::JoinString, Operand::StringCount(count)) = (instr.opcode, &instr.operand)
+            && *count >= 2
+            && let Some(start) = pc.checked_sub(*count as usize)
+            && start >= block_start
+            && let Some(joined) = join_literals(&instructions[start..], &strings)
+        {
+            instructions.truncate(start);
+            positions[index] = start;
+            instructions.push(ServerInstruction::single(
+                Opcode::PushConstantString,
+                Operand::Str(strings.len() as u32),
+            ));
+            strings.push(Cow::Owned(joined));
+            continue;
+        }
+
+        if pc > block_start {
+            let previous = &mut instructions[pc - 1];
+            if let (opcodes::PUSH_CONSTANT_INT, Operand::Int(value)) =
+                (previous.opcode, &previous.operand)
+                && let Some(pair) = ServerInstruction::fuse(*value, instr)
+            {
+                positions[index] = pc - 1;
+                *previous = pair;
                 continue;
             }
-            Operand::StringCount(c) => {
-                if is_large_operand(eff_opcode) {
-                    ResolvedOp::Large(*c as i32)
-                } else {
-                    ResolvedOp::Small(*c as u8)
-                }
-            }
-            Operand::ArrayDef(var_id, type_char) => {
-                let packed = (*var_id << 16) | (*type_char as i32);
-                if is_large_operand(eff_opcode) {
-                    ResolvedOp::Large(packed)
-                } else {
-                    ResolvedOp::Small(packed as u8)
-                }
-            }
-        };
 
-        switch_tbl_idxs.push(None);
-        flat.push(FlatInstr {
-            opcode: eff_opcode,
-            op: resolved,
-        });
-    }
+            // If the true path skips only this jump, let it fall through instead.
+            if let (Opcode::Branch, Operand::JumpTarget(otherwise)) = (instr.opcode, &instr.operand)
+                && let Operand::JumpTarget(body) = previous.operand
+                && script
+                    .instructions
+                    .get(index + 1..body)
+                    .is_some_and(|gap| gap.iter().all(|i| i.opcode == Opcode::LineNumber))
+                && previous.invert_branch(*otherwise)
+            {
+                positions[index] = pc - 1;
+                continue;
+            }
+        }
 
-    // Remove LineNumber sentinel instructions and keep track of index mapping.
-    // Build final instruction vector (without LineNumber instructions).
-    let mut final_instrs: Vec<FlatInstr> = Vec::new();
-    // Map from original index to final index (for resolving jump targets).
-    let mut orig_to_final: Vec<usize> = Vec::new(); // orig_to_final[orig] = final
-    for (i, fi) in flat.into_iter().enumerate() {
-        let _ = i;
-        if fi.opcode == 0xFFFF {
-            // LineNumber sentinel
-            orig_to_final.push(final_instrs.len()); // point to next valid instr
+        if matches!(instr.opcode, Opcode::BranchIfTrue | Opcode::BranchIfFalse) {
+            instructions.push(ServerInstruction {
+                opcode: opcodes::BRANCH_EQUALS_CONSTANT,
+                constant: Some(i32::from(instr.opcode == Opcode::BranchIfTrue)),
+                operand: instr.operand.clone(),
+            });
         } else {
-            orig_to_final.push(final_instrs.len());
-            final_instrs.push(fi);
+            instructions.push(ServerInstruction::single(
+                instr.opcode,
+                instr.operand.clone(),
+            ));
         }
     }
-    // Add sentinel for "one past end"
-    let total = final_instrs.len();
+    positions.push(instructions.len());
+    let relative = |target: usize, pc: usize| positions[target] as i32 - pc as i32 - 1;
 
-    // Resolve raw_line_entries to (pc, line) pairs using orig_to_final.
-    // Deduplicate: if multiple LineNumber entries map to the same PC, keep the last one.
-    let mut line_table: Vec<(i32, i32)> = Vec::new();
-    for (flat_idx, line) in &raw_line_entries {
-        let pc = if *flat_idx < orig_to_final.len() {
-            orig_to_final[*flat_idx] as i32
-        } else {
-            total as i32
-        };
-        // Deduplicate: skip if same PC (keep last line for that PC) or same line as previous.
-        if let Some(last) = line_table.last_mut() {
-            if last.0 == pc {
-                last.1 = *line;
-                continue;
-            }
-            if last.1 == *line {
-                // Same line number as previous entry — Java compiler skips this.
-                continue;
-            }
-        }
-        line_table.push((pc, *line));
-    }
-
-    // Second pass: convert absolute jump targets to relative offsets.
-    // Relative offset = target_final_idx - (current_final_idx + 1).
-    for (i, fi) in final_instrs.iter_mut().enumerate() {
-        if let ResolvedOp::Large(v) = &fi.op {
-            // Check if this is a branch opcode (jump target stored as absolute idx)
-            let is_branch = matches!(
-                fi.opcode,
-                6 | 7 | 8 | 9 | 10 | 31 | 32 | 68 | 69 | 70 | 71 | 72 | 73 | 86 | 87
-            );
-            if is_branch {
-                let abs_target = *v as usize;
-                let final_target = if abs_target < orig_to_final.len() {
-                    orig_to_final[abs_target]
-                } else {
-                    total // out of bounds → point to end
-                };
-                let relative = final_target as i32 - (i as i32 + 1);
-                fi.op = ResolvedOp::Large(relative);
-            }
-        }
-    }
-
-    // Convert switch table targets to relative offsets.
-    // The switch instruction is at some index `sw_idx`; each case body has an
-    // absolute target. offset = target - (sw_idx + 1).
-    // We need to find where each switch instruction is in the final list to
-    // compute relative offsets.
-    // Re-scan original instructions to find switch instruction positions.
-    let mut sw_instr_positions: HashMap<usize, usize> = HashMap::new(); // tbl_idx -> final_pos
-    {
-        for (orig_idx, orig_instr) in script.instructions.iter().enumerate() {
-            if orig_idx >= orig_to_final.len() {
-                break;
-            }
-            if orig_instr.opcode == Opcode::LineNumber {
-                continue;
-            }
-            let final_pos = orig_to_final[orig_idx];
-            if let Operand::SwitchTable(_) = &orig_instr.operand {
-                // Use orig_idx to correctly index switch_tbl_idxs (which is populated
-                // in parallel with script.instructions, including LineNumber entries).
-                if let Some(tbl_idx) = switch_tbl_idxs.get(orig_idx).and_then(|x| *x) {
-                    sw_instr_positions.insert(tbl_idx, final_pos);
-                }
-            }
-        }
-    }
-
-    // Build relative-offset switch tables.
-    let switch_tables_relative: Vec<Vec<(i32, i32)>> = switch_tables
-        .iter()
-        .enumerate()
-        .map(|(tbl_idx, table)| {
-            let sw_pos = *sw_instr_positions.get(&tbl_idx).unwrap_or(&0);
-            table
-                .iter()
-                .map(|(key, abs_target)| {
-                    let final_target = if (*abs_target as usize) < orig_to_final.len() {
-                        orig_to_final[*abs_target as usize]
-                    } else {
-                        total
-                    };
-                    let rel = final_target as i32 - (sw_pos as i32 + 1);
-                    (*key, rel)
-                })
-                .collect()
-        })
-        .collect();
-
-    // ── build the binary buffer ────────────────────────────────────────────
     let mut buf: Vec<u8> = Vec::new();
 
     // Header: scriptName\0
@@ -419,28 +292,49 @@ pub fn encode_script(script: &CompiledScript) -> Vec<u8> {
     }
 
     // ── instructions ──────────────────────────────────────────────────────
-    for fi in &final_instrs {
-        buf.extend_from_slice(&fi.opcode.to_be_bytes());
-        match &fi.op {
-            ResolvedOp::None => {}
-            ResolvedOp::Small(v) => {
-                buf.push(*v);
+    let mut switches = Vec::new();
+    for (pc, instr) in instructions.iter().enumerate() {
+        if instr.opcode == Opcode::Command as u16 {
+            let packed = match instr.operand {
+                Operand::Int(value) => value,
+                _ => 0,
+            };
+            buf.extend_from_slice(&(packed as u16).to_be_bytes());
+            buf.push((packed >> 16) as u8);
+            continue;
+        }
+        buf.extend_from_slice(&instr.opcode.to_be_bytes());
+        if let Some(constant) = instr.constant {
+            buf.extend_from_slice(&constant.to_be_bytes());
+        }
+        let operand = match instr.operand {
+            Operand::None => 0,
+            Operand::Int(value) => value,
+            Operand::Long(value) => value as i32,
+            Operand::Str(index) => {
+                buf.extend(encode_rs2_string(&strings[index as usize]));
+                buf.push(0);
+                continue;
             }
-            ResolvedOp::Large(v) => {
-                buf.extend_from_slice(&v.to_be_bytes());
+            Operand::JumpTarget(target) => relative(target, pc),
+            Operand::SwitchTable(index) => {
+                switches.push((pc, &script.switch_tables[index as usize]));
+                (switches.len() - 1) as i32
             }
-            ResolvedOp::Str(s) => {
-                buf.extend(encode_rs2_string(s));
-                buf.push(0); // null terminator
-            }
+            Operand::StringCount(count) => count as i32,
+            Operand::ArrayDef(id, ty) => (id << 16) | i32::from(ty),
+        };
+        if instr.constant.is_some() || is_large_operand(instr.opcode) {
+            buf.extend_from_slice(&operand.to_be_bytes());
+        } else {
+            buf.push(operand as u8);
         }
     }
 
-    // ── trailer ───────────────────────────────────────────────────────────
     let trailer_start = buf.len();
 
     // _instructions (instruction count)
-    buf.extend_from_slice(&(final_instrs.len() as i32).to_be_bytes());
+    buf.extend_from_slice(&(instructions.len() as i32).to_be_bytes());
 
     // intLocalCount, stringLocalCount
     buf.extend_from_slice(&script.int_local_count.to_be_bytes());
@@ -451,12 +345,12 @@ pub fn encode_script(script: &CompiledScript) -> Vec<u8> {
     buf.extend_from_slice(&script.string_arg_count.to_be_bytes());
 
     // switches byte + switch tables
-    buf.push(switch_tables_relative.len() as u8);
-    for table in &switch_tables_relative {
+    buf.push(switches.len() as u8);
+    for (pc, table) in switches {
         buf.extend_from_slice(&(table.len() as u16).to_be_bytes());
-        for (key, offset) in table {
+        for &(key, target) in table.iter() {
             buf.extend_from_slice(&key.to_be_bytes());
-            buf.extend_from_slice(&offset.to_be_bytes());
+            buf.extend_from_slice(&relative(target, pc).to_be_bytes());
         }
     }
 

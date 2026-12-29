@@ -28,6 +28,14 @@ opcodes! {
     BRANCH_GREATER_THAN = 10 => "branch_greater_than";
     PUSH_VARS = 11 => "push_vars";
     POP_VARS = 12 => "pop_vars";
+    PUSH_CONSTANT_INT_PAIR = 13 => "push_constant_int_pair";
+    SET_INT_LOCAL = 14 => "set_int_local";
+    BRANCH_NOT_CONSTANT = 15 => "branch_not_constant";
+    BRANCH_EQUALS_CONSTANT = 16 => "branch_equals_constant";
+    BRANCH_LESS_THAN_CONSTANT = 17 => "branch_less_than_constant";
+    BRANCH_GREATER_THAN_CONSTANT = 18 => "branch_greater_than_constant";
+    BRANCH_LESS_THAN_OR_EQUALS_CONSTANT = 19 => "branch_less_than_or_equals_constant";
+    BRANCH_GREATER_THAN_OR_EQUALS_CONSTANT = 20 => "branch_greater_than_or_equals_constant";
     RETURN = 21 => "return";
     GOSUB = 22 => "gosub";
     JUMP = 23 => "jump";
@@ -658,9 +666,16 @@ pub fn opcode(command: &str) -> Option<u16> {
         .map(|&(_, opcode)| opcode)
 }
 
-/// Whether `opcode`'s operand takes 4 bytes rather than 1.
+/// Server superinstructions carry the two original signed operands in order.
+#[inline]
+pub fn is_pair_operand(opcode: u16) -> bool {
+    (PUSH_CONSTANT_INT_PAIR..=BRANCH_GREATER_THAN_OR_EQUALS_CONSTANT).contains(&opcode)
+}
+
+/// Whether `opcode` has a single 4-byte integer operand.
 pub fn is_large_operand(opcode: u16) -> bool {
     opcode <= 100
+        && !is_pair_operand(opcode)
         && !matches!(
             opcode,
             RETURN | GOSUB | JUMP | POP_INT_DISCARD | POP_STRING_DISCARD
