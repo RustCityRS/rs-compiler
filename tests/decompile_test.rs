@@ -808,14 +808,21 @@ fn oc_find_string_first_signature_removes_spills_without_changing_bytes() {
     }
 }
 
-#[test]
-fn conflicting_chat_filter_uses_keep_numeric_storage() {
-    let format =
-        Format::parse("21=Return\n33=PushIntLocal\n9001=as_boolean\n9002=as_chatfilter\n").unwrap();
+fn roundtrip_command_uses(source: &str) -> (Vec<Type>, String) {
+    let format = Format::parse(
+        "0=PushConstantInt\n6=Branch\n7=BranchNot\n21=Return\n33=PushIntLocal\n\
+         86=BranchIfTrue\n87=BranchIfFalse\n9001=as_boolean\n9002=as_chatfilter\n\
+         9003=as_intbool\n9004=as_integer\n",
+    )
+    .unwrap();
     let mut registry = SymbolRegistry::new();
+    registry.register_constant("false".into(), Type::Int, Some(0), None);
+    registry.register_constant("true".into(), Type::Int, Some(1), None);
     let commands = [
         ("as_boolean", 9001, Type::Boolean),
         ("as_chatfilter", 9002, Type::ChatFilter),
+        ("as_intbool", 9003, Type::IntBool),
+        ("as_integer", 9004, Type::Int),
     ]
     .into_iter()
     .map(|(name, opcode, ty)| {
@@ -831,11 +838,7 @@ fn conflicting_chat_filter_uses_keep_numeric_storage() {
         }
     })
     .collect::<Vec<_>>();
-    let source = Source::parse(
-        "[proc,value](int $value)\nas_boolean($value);\nas_chatfilter($value);",
-        Path::new("conflicting.cs2"),
-    )
-    .unwrap();
+    let source = Source::parse(source, Path::new("commands.cs2")).unwrap();
     clientscript::register(
         &source.file,
         &HashMap::from([("[proc,value]".into(), 1)]),
@@ -853,7 +856,6 @@ fn conflicting_chat_filter_uses_keep_numeric_storage() {
         &mut registry,
     )
     .unwrap();
-    assert_eq!(signatures[&1].param_types, [Type::Int]);
     let text = decompile::decompile(
         &scripts[&1],
         1,
@@ -871,6 +873,38 @@ fn conflicting_chat_filter_uses_keep_numeric_storage() {
         .remove(0)
         .1;
     assert_eq!(original, rebuilt, "{text}");
+    (signatures[&1].param_types.clone(), text)
+}
+
+#[test]
+fn conflicting_chat_filter_uses_keep_numeric_storage() {
+    let (params, _) = roundtrip_command_uses(
+        "[proc,value](int $value)\nas_boolean($value);\nas_chatfilter($value);",
+    );
+    assert_eq!(params, [Type::Int]);
+}
+
+#[test]
+fn only_integer_flags_use_boolean_constants() {
+    let (params, text) = roundtrip_command_uses(
+        "[proc,value](int $enabled, int $flag, int $count)\n\
+         as_boolean(false);\nas_intbool(1);\nas_integer(1);\n\
+         as_boolean($enabled);\nas_intbool($flag);\n\
+         if ($enabled = 1) { return; }\n\
+         if ($flag ! 0) { return; }\n\
+         if ($count ! 0) { return; }\n",
+    );
+    assert_eq!(params, [Type::Boolean, Type::IntBool, Type::Int]);
+    for expected in [
+        "as_boolean(false)",
+        "as_intbool(^true)",
+        "as_integer(1)",
+        "$boolean0 = true",
+        "$intbool1 ! ^false",
+        "$int2 ! 0",
+    ] {
+        assert!(text.contains(expected), "{expected} in {text}");
+    }
 }
 
 #[test]

@@ -954,8 +954,6 @@ fn format_expr(
         let constant = match (*value, hint) {
             (i32::MAX, _) => Some("max_32bit_int"),
             (i32::MIN, _) => Some("min_32bit_int"),
-            (0, Some(Type::IntBool)) => Some("false"),
-            (1, Some(Type::IntBool)) => Some("true"),
             _ => None,
         };
         let prefixed = match hint {
@@ -978,6 +976,7 @@ fn format_expr(
             return;
         }
         let names: &[&str] = match hint {
+            Some(Type::IntBool) if canonical => &["false", "true"],
             Some(Type::IfType) => &[
                 "iftype_layer",
                 "iftype_inputbox",
