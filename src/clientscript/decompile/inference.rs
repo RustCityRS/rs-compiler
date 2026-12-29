@@ -4,12 +4,15 @@ use crate::arguments::{
     command_hints, command_parameters, command_returns, expression_types, proc_hints, stack_hints,
 };
 use crate::clientscript::hooks::{self, HookArg};
+use crate::lexer::Lexer;
 use crate::parser::{
     BinOp, Expr, ScriptDeclaration, ScriptFile, Statement, StringPart, array_name,
 };
 use crate::symbol::{SymbolKind, SymbolRegistry, SymbolTable};
+use crate::token::Kind;
 use crate::types::{BaseVarType, Type};
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 struct Node {
     parent: usize,
@@ -31,8 +34,6 @@ struct Scope {
     arrays: HashMap<i32, usize>,
     /// Arrays the script reads without defining: they come in as parameters.
     array_params: HashMap<i32, usize>,
-    /// Returns the script's own end gives -1: their type isn't an int.
-    negative_returns: Vec<usize>,
 }
 
 pub struct Inferred {
@@ -111,7 +112,7 @@ impl Inference<'_> {
         self.nodes.push(Node {
             parent: id,
             kind: ty.base_type(),
-            ty: (!matches!(ty, Type::Int | Type::Long | Type::Any)).then_some(ty),
+            ty: (!matches!(ty, Type::Int | Type::Long)).then_some(ty),
             conflict: false,
             numeric: false,
             only_taken: false,
@@ -494,7 +495,7 @@ impl Inference<'_> {
             _ => vec![self.node(hint.unwrap_or(Type::Int))],
         };
         if let Some(ty) = hint
-            && !matches!(ty, Type::Int | Type::Any)
+            && ty != Type::Int
             && values.len() == 1
         {
             let target = self.node(ty);
@@ -579,26 +580,15 @@ impl Inference<'_> {
     }
 }
 
-/// A script's end is written out when it isn't the one its types give
-/// it: a second return in a row, or defaults with a -1 among them where
-/// the script's other returns hand on values.
+/// An explicit fallback replaces the default return the client compiler appends.
 pub(crate) fn written_end(body: &[Statement], return_types: &[Type]) -> bool {
     match body {
         [.., Statement::Return { .. }, Statement::Return { .. }] => true,
-        [rest @ .., Statement::Return { values, .. }] => {
-            let literal = |value: &Expr| {
-                matches!(
-                    value,
-                    Expr::IntLiteral(_) | Expr::StringLiteral(_) | Expr::LongLiteral(_)
-                )
-            };
-            let mut others = vec![Vec::new(); values.len()];
-            collect_returns(rest, &mut others);
-            values.len() > 1
-                && values.len() == return_types.len()
-                && values
-                    .iter()
-                    .any(|value| matches!(value, Expr::IntLiteral(-1)))
+        [.., Statement::Return { values, .. }] => {
+            values.len() == return_types.len()
+                && values.iter().zip(return_types).any(|(value, ty)| {
+                    matches!(value, Expr::IntLiteral(-1)) && ty.default_return_value() != -1
+                })
                 && values
                     .iter()
                     .zip(return_types)
@@ -610,8 +600,6 @@ pub(crate) fn written_end(body: &[Statement], return_types: &[Type]) -> bool {
                         Expr::LongLiteral(value) => *value == 0,
                         _ => false,
                     })
-                && !others[0].is_empty()
-                && others.iter().flatten().any(|value| !literal(value))
         }
         _ => false,
     }
@@ -698,7 +686,6 @@ pub fn infer(
             returns: Vec::new(),
             arrays: HashMap::new(),
             array_params: HashMap::new(),
-            negative_returns: Vec::new(),
         };
         for param in &script.params {
             let id = inference.node(param.param_type);
@@ -725,9 +712,6 @@ pub fn infer(
             let mut returned = vec![Vec::new(); values.len()];
             collect_returns(&script.body, &mut returned);
             for (index, value) in values.iter().enumerate() {
-                if matches!(value, Expr::IntLiteral(-1)) {
-                    scope.negative_returns.push(index);
-                }
                 if matches!(value, Expr::IntLiteral(-1))
                     && returned[index]
                         .iter()
@@ -797,7 +781,6 @@ pub fn infer(
             let scope = inference.scopes[&key].clone();
             let order = inference.orders.get(&key).cloned();
             let array_params = scope.array_params.clone();
-            let negative_returns = scope.negative_returns.clone();
             let mut locals = scope.locals;
             for (array, id) in scope.arrays {
                 locals.insert(format!("array{array}"), id);
@@ -820,11 +803,7 @@ pub fn infer(
                     returns: scope
                         .returns
                         .into_iter()
-                        .enumerate()
-                        .map(|(index, id)| match inference.ty(id) {
-                            Type::Int if negative_returns.contains(&index) => Type::Any,
-                            ty => ty,
-                        })
+                        .map(|id| inference.ty(id))
                         .collect(),
                     locals: locals
                         .into_iter()
@@ -894,22 +873,27 @@ pub fn named_literal(
         return (registry.lookup_reference(&placeholder, ty) == Some(value))
             .then_some(Expr::Identifier(placeholder));
     }
-    Some(
-        if name.split(':').all(|part| {
-            part.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_')
-                && part
-                    .chars()
-                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-                && !matches!(
-                    part,
-                    "true" | "false" | "null" | "if" | "else" | "while" | "return"
-                )
-        }) {
-            Expr::Identifier(name)
-        } else {
-            Expr::StringLiteral(name)
-        },
-    )
+    Some(if name.split(':').all(bare_name) {
+        Expr::Identifier(name)
+    } else {
+        Expr::StringLiteral(name)
+    })
+}
+
+fn bare_name(part: &str) -> bool {
+    if part.starts_with(|ch: char| ch.is_ascii_digit()) {
+        return Lexer::new(part, &PathBuf::new()).tokenize().is_ok_and(|tokens| {
+            matches!(tokens.as_slice(), [token, _] if token.kind == Kind::Identifier && token.value == part)
+        });
+    }
+    !part.is_empty()
+        && part
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        && !matches!(
+            part,
+            "true" | "false" | "null" | "if" | "else" | "while" | "return"
+        )
 }
 
 fn format_expr(

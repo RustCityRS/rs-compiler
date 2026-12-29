@@ -26,6 +26,36 @@ impl Names for TestNames {
 }
 
 #[test]
+fn digit_leading_object_names_follow_the_lexer() {
+    struct Objects;
+    impl Names for Objects {
+        fn name(&self, kind: &str, id: u32) -> String {
+            match (kind, id) {
+                ("obj", 1) => "3doseadvanced_hunter_potion".into(),
+                ("obj", 2) => "0x12".into(),
+                _ => TestNames.name(kind, id),
+            }
+        }
+    }
+    let mut registry = SymbolRegistry::new();
+    registry.register_entity_id("3doseadvanced_hunter_potion".into(), Type::Obj, 1);
+    registry.register_entity_id("0x12".into(), Type::Obj, 2);
+    let signature = decompile::Signature {
+        param_types: vec![Type::Obj, Type::Obj],
+        ..Default::default()
+    };
+    let text = decompile::component_hook_text(
+        &[HookArg::Int(2), HookArg::Int(1), HookArg::Int(2)],
+        None,
+        &HashMap::from([(2, signature)]),
+        &Objects,
+        &registry,
+    )
+    .unwrap();
+    assert_eq!(text, r#"callback(3doseadvanced_hunter_potion, "0x12")"#);
+}
+
+#[test]
 fn quoted_hooks_preserve_arguments_transmits_and_clearing() {
     for explicit in [false, true] {
         for transmits in [false, true] {
@@ -1132,11 +1162,24 @@ fn roundtrip_inferred(source: &str) -> (Vec<Type>, String) {
 }
 
 #[test]
-fn an_end_that_defaults_to_minus_one_is_not_an_int() {
-    let (returns, text) =
-        roundtrip_inferred("[proc,value](int $v)(any)\nif ($v = 1) {\n    return(5);\n}\n");
-    assert_eq!(returns, vec![Type::Any]);
-    assert!(!text.contains("return(-1)"), "{text}");
+fn negative_fallback_stays_explicit() {
+    let (returns, text) = roundtrip_inferred(
+        "[proc,value](int $v)(int)\nif ($v = 1) {\n    return(5);\n}\nreturn(-1);\n",
+    );
+    assert_eq!(returns, vec![Type::Int]);
+    assert!(text.ends_with("return(-1);\n"), "{text}");
+}
+
+#[test]
+fn explicit_negative_fallback_keeps_integer_returns() {
+    let (returns, text) = roundtrip_inferred(
+        "[proc,value](int $v)(int, int)\nreturn(44405978, 1250324);\nreturn(-1, 0);\n",
+    );
+    assert_eq!(returns, vec![Type::Int, Type::Int]);
+    assert!(
+        text.ends_with("return(44405978, 1250324);\nreturn(-1, 0);\n"),
+        "{text}"
+    );
 }
 
 #[test]
