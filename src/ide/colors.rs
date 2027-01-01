@@ -1,7 +1,5 @@
 use super::fields::Value;
-use super::{
-    Color, DocumentColor, Index, Location, Symbol, SymbolKind, TextEdit, TokenKind, config, index,
-};
+use super::{Color, DocumentColor, Index, Location, TextEdit, TokenKind, config, context, index};
 use crate::project::{Document, Project, SourceId};
 use crate::symbol::SymbolKind as RegistryKind;
 use crate::token::Kind;
@@ -202,18 +200,21 @@ impl Scan<'_> {
     fn config(&mut self) {
         let kind = self.document.config.as_deref().unwrap();
         let tokens = config::typed_tokens(self.document, self.index.config_types());
-        let color_file = self
-            .document
-            .label
-            .file_stem()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| matches!(name, "colour" | "color" | "colours" | "colors"));
         let mut constant = None;
         for typed in tokens {
             let token = typed.token;
             let text = &self.document.text[token.range.clone()];
             if kind == "constant" && token.declaration {
-                constant = named_encoding(text).or(color_file.then_some(Encoding::Rgb));
+                let name = text.trim_start_matches('^');
+                let ty =
+                    self.project
+                        .registry
+                        .lookup_constant(name)
+                        .and_then(|symbol| match &symbol.kind {
+                            RegistryKind::Constant { const_type, .. } => Some(*const_type),
+                            _ => None,
+                        });
+                constant = constant_encoding(name, ty, Some(self.document));
             }
             if token.kind == TokenKind::String {
                 self.tags(token.range.clone());
@@ -265,134 +266,66 @@ impl Scan<'_> {
                 !matches!(token.kind, Kind::SingleLineComment | Kind::MultiLineComment)
             })
             .collect::<Vec<_>>();
-        let scripts = self
-            .index
-            .references_in(self.document.id)
-            .filter(|reference| reference.declaration)
-            .map(|reference| self.index.symbol(reference.symbol))
-            .filter(|symbol| {
-                matches!(
-                    symbol.kind,
-                    SymbolKind::Procedure | SymbolKind::ClientScript | SymbolKind::Trigger
-                )
+        // Both streams are ordered by source offset. Bind each token once, including
+        // the ones inside quoted callbacks, before asking for its expected type.
+        let index = self.index;
+        let mut references = index.references_in(self.document.id).peekable();
+        let bindings = tokens
+            .iter()
+            .map(|(_, range)| {
+                while references
+                    .peek()
+                    .is_some_and(|r| r.location.range.start < range.start)
+                {
+                    references.next();
+                }
+                references
+                    .peek()
+                    .filter(|r| r.location.range == *range)
+                    .map(|r| index.symbol(r.symbol))
             })
             .collect::<Vec<_>>();
-        let mut stack: Vec<(Vec<Option<Encoding>>, usize, usize)> = Vec::new();
+        let expected = context::expected_types(&tokens, &bindings);
         for (i, (token, range)) in tokens.iter().enumerate() {
-            if token.kind == Kind::LParen {
-                let previous = i.checked_sub(1).map(|i| tokens[i]);
-                let symbol = previous.and_then(|(_, range)| self.symbol(range.start));
-                let encodings = if previous.is_some_and(|(token, _)| token.kind == Kind::Return) {
-                    scripts
-                        .iter()
-                        .find(|symbol| {
-                            symbol.container.is_none()
-                                && symbol.extent.as_ref().is_some_and(|extent| {
-                                    extent.source == self.document.id
-                                        && extent.range.contains(&range.start)
-                                })
-                        })
-                        .map(|symbol| {
-                            symbol
-                                .returns
-                                .iter()
-                                .map(|ty| (*ty == Type::Colour).then_some(Encoding::Rgb))
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                } else {
-                    symbol
-                        .filter(|symbol| {
-                            matches!(
-                                symbol.kind,
-                                SymbolKind::Command
-                                    | SymbolKind::Procedure
-                                    | SymbolKind::ClientScript
-                                    | SymbolKind::Trigger
-                            )
-                        })
-                        .map(|symbol| {
-                            symbol
-                                .parameters
-                                .iter()
-                                .enumerate()
-                                .map(|(argument, (_, ty))| {
-                                    if *ty == Type::Colour {
-                                        Some(Encoding::Rgb)
-                                    } else {
-                                        command_encoding(symbol, argument)
-                                    }
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                };
-                stack.push((encodings, 0, range.end));
-            } else if matches!(token.kind, Kind::Comma | Kind::RParen) {
-                if let Some((encodings, argument, start)) = stack.last_mut() {
-                    if let Some(Some(encoding)) = encodings.get(*argument) {
-                        let first = tokens.partition_point(|(_, range)| range.start < *start);
-                        if first < i {
-                            self.value(tokens[first].1.start..tokens[i - 1].1.end, *encoding);
-                        }
-                    }
-                    *argument += 1;
-                    *start = range.end;
-                }
-                if token.kind == Kind::RParen {
-                    stack.pop();
-                }
-            } else if token.kind == Kind::Equals || token.kind == Kind::ComparisonOperator {
-                let previous = i.checked_sub(1).map(|i| tokens[i]);
-                if previous
-                    .and_then(|(_, range)| self.symbol(range.start))
-                    .is_some_and(|symbol| symbol.value_type == Some(Type::Colour))
-                    && let Some((next, next_range)) = tokens.get(i + 1)
-                {
-                    let end = if next.kind == Kind::ConstantVar
-                        || next.kind == Kind::BinaryOperator && next.value == "-"
-                    {
-                        tokens.get(i + 2).map(|(_, range)| range.end)
-                    } else if next.kind == Kind::Number {
-                        Some(next_range.end)
-                    } else {
-                        None
-                    };
-                    if let Some(end) = end {
-                        self.value(next_range.start..end, Encoding::Rgb);
+            if expected[i] == Some(Type::ColourIndex) {
+                continue;
+            }
+            let encoding = expected[i].and_then(Encoding::from_type);
+            match token.kind {
+                Kind::Number => {
+                    if let Some(encoding) = encoding {
+                        let start = i
+                            .checked_sub(1)
+                            .map(|j| tokens[j])
+                            .filter(|(token, _)| {
+                                token.kind == Kind::BinaryOperator && token.value == "-"
+                            })
+                            .map_or(range.start, |(_, sign)| sign.start);
+                        self.value(start..range.end, encoding);
                     }
                 }
-            } else if token.kind == Kind::ConstantVar {
-                let Some((_, name_range)) = tokens.get(i + 1) else {
-                    continue;
-                };
-                let symbol = self.symbol(name_range.start);
-                let encoding = symbol.and_then(|symbol| {
-                    if symbol.value_type == Some(Type::Colour) {
-                        Some(Encoding::Rgb)
-                    } else {
-                        named_encoding(&symbol.name).or_else(|| {
-                            let source =
-                                self.project.document(symbol.definition.as_ref()?.source)?;
-                            matches!(
-                                source.label.file_stem()?.to_str()?,
-                                "colour" | "color" | "colours" | "colors"
-                            )
-                            .then_some(Encoding::Rgb)
-                        })
+                Kind::ConstantVar if i + 1 < tokens.len() => {
+                    let symbol = bindings[i + 1];
+                    let ty = symbol.and_then(|s| s.value_type);
+                    if ty == Some(Type::ColourIndex) {
+                        continue;
                     }
-                });
-                if let Some(encoding) = encoding {
-                    self.value(range.start..name_range.end, encoding);
+                    // A typed argument or return wins over the file's default RGB.
+                    let encoding = encoding.or_else(|| {
+                        let symbol = symbol?;
+                        let source = symbol
+                            .definition
+                            .as_ref()
+                            .and_then(|d| self.project.document(d.source));
+                        constant_encoding(&symbol.name, ty, source)
+                    });
+                    if let Some(encoding) = encoding {
+                        self.value(range.start..tokens[i + 1].1.end, encoding);
+                    }
                 }
+                _ => {}
             }
         }
-    }
-
-    fn symbol(&self, offset: usize) -> Option<&Symbol> {
-        self.index
-            .at(self.document.id, offset)
-            .map(|reference| self.index.symbol(reference.symbol))
     }
 
     fn tags(&mut self, range: Range<usize>) {
@@ -465,35 +398,24 @@ impl Scan<'_> {
     }
 }
 
-fn named_encoding(name: &str) -> Option<Encoding> {
-    match name.rsplit('_').next()? {
-        "rgb" => Some(Encoding::Rgb),
-        "argb" => Some(Encoding::Argb),
-        "rgb15" => Some(Encoding::Rgb15),
-        "hsl" => Some(Encoding::Hsl),
-        _ => None,
-    }
-}
-
-fn command_encoding(symbol: &Symbol, argument: usize) -> Option<Encoding> {
-    if symbol.kind != SymbolKind::Command {
+fn constant_encoding(
+    name: &str,
+    declared: Option<Type>,
+    source: Option<&Document>,
+) -> Option<Encoding> {
+    let ty = declared
+        .filter(|ty| ty.is_colour() || *ty == Type::ColourIndex)
+        .or_else(|| name.rsplit('_').next().and_then(Type::from_name));
+    if ty == Some(Type::ColourIndex) {
         return None;
     }
-    match (symbol.name.as_str(), argument) {
-        ("if_setcolour", 1)
-            if symbol
-                .parameters
-                .first()
-                .is_some_and(|(_, ty)| *ty == Type::Component) =>
-        {
-            Some(Encoding::Rgb)
-        }
-        ("text_coord", 2) => Some(Encoding::Rgb),
-        ("if_setrecol" | "cc_setrecol" | "op1131", 1 | 2) => Some(Encoding::Hsl),
-        ("op5401", 1) => Some(Encoding::Rgb),
-        ("hsvtorgb", 0) => Some(Encoding::Hsl),
-        _ => None,
-    }
+    ty.and_then(Encoding::from_type).or_else(|| {
+        matches!(
+            source?.label.file_stem()?.to_str()?,
+            "colour" | "color" | "colours" | "colors"
+        )
+        .then_some(Encoding::Rgb)
+    })
 }
 
 fn number(text: &str) -> Option<u32> {
@@ -513,6 +435,18 @@ fn number(text: &str) -> Option<u32> {
 }
 
 impl Encoding {
+    pub(super) fn from_type(ty: Type) -> Option<Self> {
+        Some(match ty {
+            Type::Colour => Self::Rgb,
+            Type::Argb => Self::Argb,
+            Type::Rgb15 => Self::Rgb15,
+            Type::Hsl => Self::Hsl,
+            Type::Hsl32 => Self::Hsl32,
+            Type::Gray12 => Self::Gray12,
+            _ => return None,
+        })
+    }
+
     fn decode(self, value: u32) -> Color {
         match self {
             Self::Rgb | Self::Argb => Color {

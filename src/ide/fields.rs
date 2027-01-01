@@ -928,11 +928,13 @@ pub(super) fn slot(
 }
 
 fn of_type(ty: Type) -> Value {
+    if let Some(encoding) = Encoding::from_type(ty) {
+        return Color(encoding);
+    }
     match ty {
         Type::String => Text,
         Type::Boolean => Flag,
-        Type::Colour => Color(Encoding::Rgb),
-        Type::Int | Type::Long | Type::Char | Type::Coord => Number,
+        Type::Int | Type::Long | Type::Char | Type::Coord | Type::ColourIndex => Number,
         _ => Config(ty),
     }
 }

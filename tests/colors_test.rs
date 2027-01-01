@@ -1,3 +1,4 @@
+use runec::clientscript::format::Format;
 use runec::ide::Color;
 use runec::project::{Options, Project, SourceId, Target};
 use runec::sources::Scope;
@@ -68,6 +69,159 @@ fn script_colors_follow_types_constants_and_unsaved_definitions() {
         .update(constants, 2, "^red_rgb=0x00FF00\n^green_rgb=0xFF00\n")
         .unwrap();
     assert_eq!(previews(&project, source)[0].1, GREEN);
+}
+
+#[test]
+fn cs2_swatches_follow_declared_types_including_individual_return_slots() {
+    let mut project = Project::new(
+        Target::Client(Format::parse("21=Return\n").unwrap()),
+        SymbolRegistry::new(),
+        Options::default(),
+    );
+    let text = "[proc,test]()(coord, colour)\n\
+                def_colour $background = 0x222222;\n\
+                $background = 0xbbbbbb;\n\
+                def_int $colour5 = 0x222222;\n\
+                def_colour $masked = calc($colour5 * 256);\n\
+                ~paint(0xff0000);\n\
+                return(0_41_51_35_35, 0x00ff00);\n\
+                [proc,paint](colour $value)\n\
+                $value = 0xff0000;\n";
+    let source = project.open("test.cs2", Scope::Client, 1, text);
+    let gray = |channel: f64| Color {
+        red: channel / 255.0,
+        green: channel / 255.0,
+        blue: channel / 255.0,
+        alpha: 1.0,
+    };
+    assert_eq!(
+        previews(&project, source),
+        vec![
+            ("0x222222".into(), gray(34.0)),
+            ("0xbbbbbb".into(), gray(187.0)),
+            ("0xff0000".into(), RED),
+            ("0x00ff00".into(), GREEN),
+            ("0xff0000".into(), RED),
+        ]
+    );
+    let start = text.find("0x222222").unwrap();
+    let edit = project
+        .color_presentation(source, start..start + 8, GREEN)
+        .unwrap();
+    assert_eq!(edit.replacement, "0x00ff00");
+}
+
+#[test]
+fn cs2_colour_encodings_follow_nested_calls_comparisons_and_edits() {
+    let mut registry = SymbolRegistry::new();
+    registry.register_command(
+        "draw".into(),
+        1,
+        vec![Type::Hsl, Type::Rgb15, Type::ColourIndex],
+        vec![],
+    );
+    registry.register_command("pack".into(), 2, vec![Type::Argb], vec![Type::Rgb15]);
+    registry.register_command("hsvtorgb".into(), 3, vec![Type::Int], vec![]);
+    let mut project = Project::new(
+        Target::Client(Format::parse("21=Return\n").unwrap()),
+        registry,
+        Options::default(),
+    );
+    project.open_config(
+        "colour.constant",
+        Scope::Global,
+        1,
+        "^shade=960\n",
+        "constant",
+    );
+    let text = "[proc,test](hsl $tone)(hsl32, gray12, colourindex)\n\
+                def_rgb15 $short = 31744;\n\
+                $short = 992;\n\
+                if (960 ! $tone) {\n\
+                    draw(^shade, pack(/* 😀 */ 0x80ff0000), ^shade);\n\
+                }\n\
+                hsvtorgb(960);\n\
+                return(0x00000038, 2048, 0xff0000);\n";
+    let source = project.open("packed.cs2", Scope::Client, 1, text);
+    let swatches = project.document_colors(source);
+    let edits = swatches
+        .iter()
+        .map(|swatch| {
+            let edit = project.color_presentation(source, swatch.range.clone(), GREEN);
+            (&text[swatch.range.clone()], edit.map(|e| e.replacement))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        edits,
+        [
+            ("31744", Some("992".into())),
+            ("992", Some("992".into())),
+            ("960", Some("22464".into())),
+            ("^shade", None),
+            ("0x80ff0000", Some("0xff00ff00".into())),
+            ("0x00000038", Some("0x01c1542a".into())),
+            ("2048", Some("2929".into())),
+        ]
+    );
+    assert_eq!(swatches[0].color, RED);
+    assert_eq!(swatches[1].color, GREEN);
+    assert_eq!(swatches[2].color, swatches[3].color);
+    assert_eq!(
+        swatches[4].color,
+        Color {
+            alpha: 128.0 / 255.0,
+            ..RED
+        }
+    );
+    assert_eq!(swatches[5].color.red, 0.65625);
+    assert_eq!(swatches[6].color.red, 0.5);
+}
+
+#[test]
+fn typed_constants_and_config_values_use_their_declared_encoding() {
+    let mut registry = SymbolRegistry::new();
+    registry.register_constant("packed".into(), Type::Rgb15, Some(31744), None);
+    registry.register_constant("index_rgb".into(), Type::ColourIndex, Some(42), None);
+    let mut project = Project::new(Target::Rune, registry, Options::default());
+    let constants = project.open_config(
+        "colour.constant",
+        Scope::Global,
+        1,
+        "^packed=31744\n^index_rgb=42\n^other_gray12=4096\n",
+        "constant",
+    );
+    assert_eq!(
+        previews(&project, constants),
+        vec![
+            ("31744".into(), RED),
+            (
+                "4096".into(),
+                Color {
+                    green: 1.0,
+                    blue: 1.0,
+                    ..RED
+                }
+            ),
+        ]
+    );
+    let source = project.open(
+        "test.rs2",
+        Scope::Rune,
+        1,
+        "[proc,test]\ndef_int $a = ^packed;\ndef_int $b = ^index_rgb;\n",
+    );
+    assert_eq!(previews(&project, source), vec![("^packed".into(), RED)]);
+    let source = project.open_config(
+        "test.enum",
+        Scope::Global,
+        1,
+        "[test]\ninputtype=colourindex\noutputtype=rgb15\nval=31744,992\ndefault=31744\n",
+        "enum",
+    );
+    assert_eq!(
+        previews(&project, source),
+        vec![("992".into(), GREEN), ("31744".into(), RED)]
+    );
 }
 
 #[test]

@@ -90,8 +90,7 @@ pub fn infer_signatures(
         let mut file = clientscript::parse(&text, Path::new("inference.cs2"))
             .with_context(|| format!("Parsing inferred clientscript {id}"))?;
         let script = &mut file.scripts[0];
-        // An uncalled proc can return literal IDs. Its -1 default rules out int,
-        // but only a declaration can distinguish e.g. an object from a graphic.
+        // A matching default can still be ambiguous, e.g. int and colour both push 0.
         if let Some(Statement::Return { values, .. }) = script.body.last()
             && let Some(SymbolKind::Script { return_types, .. }) = registry
                 .lookup_script_by_trigger(&script.trigger, &script.name)
@@ -102,9 +101,11 @@ pub fn infer_signatures(
                 script.return_types.iter_mut().zip(values).zip(return_types)
             {
                 if *ty == Type::Int
-                    && matches!(value, Expr::IntLiteral(-1))
+                    && matches!(value, Expr::IntLiteral(v) if *v == declared.default_return_value())
                     && declared.base_type() == BaseVarType::Integer
-                    && declared.to_char() != 'i'
+                    && (declared.to_char() != 'i'
+                        || declared.is_colour()
+                        || declared == Type::ColourIndex)
                 {
                     *ty = declared;
                 }

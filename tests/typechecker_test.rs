@@ -165,6 +165,15 @@ fn simple_int_local_typechecks() {
 }
 
 #[test]
+fn packed_colour_arithmetic_returns_an_integer() {
+    let result = check_test(
+        "[proc,pack](int $red, int $green, int $blue)(colour)\n\
+         return(calc($red * 65536 | $green * 256 | $blue));\n",
+    );
+    assert_eq!(result.error_count(), 0, "{}", result.dump());
+}
+
+#[test]
 fn proc_with_typed_params_typechecks() {
     let res = check(
         "[proc,double](int $x)(int)\n\

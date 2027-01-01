@@ -41,11 +41,12 @@ fn is_literal_type(t: Type) -> bool {
 /// A colour or a region coord is a value.
 pub(crate) fn is_value_type(ty: Type) -> bool {
     is_literal_type(ty)
+        || ty.is_colour()
         || matches!(
             ty,
             Type::Error
                 | Type::Any
-                | Type::Colour
+                | Type::ColourIndex
                 | Type::IntBool
                 | Type::ClanForumQfc
                 | Type::IntArray
@@ -1289,6 +1290,10 @@ impl<'a> TypeChecker<'a> {
             Expr::Calc(inner) => {
                 let expected = hint.unwrap_or(Type::Int);
                 let inner_type = self.infer_expr_type(inner, locals, line, Some(expected));
+                // Inside calc, & and | combine bits on the integer stack.
+                if matches!(inner.as_ref(), Expr::LogicalOp { .. }) {
+                    return Some(Type::Int);
+                }
                 if let Some(ref it) = inner_type
                     && it.base_type() == BaseVarType::String
                     && *it != Type::Error

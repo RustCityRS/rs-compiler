@@ -18,6 +18,12 @@ pub enum Type {
     Long,
     Char,
     Colour,
+    Argb,
+    Rgb15,
+    Hsl,
+    Hsl32,
+    Gray12,
+    ColourIndex,
     Coord,
 
     // Game entity types
@@ -213,7 +219,7 @@ impl Type {
     }
 
     /// Default value for uninitialised local variable declarations.
-    /// Boolean and Int default to 0; all other int-based types default to -1 (null).
+    /// Booleans and integer values default to 0. IDs default to -1 (null).
     pub fn default_int_value(&self) -> i32 {
         match self {
             Type::Int | Type::Boolean => 0,
@@ -223,7 +229,7 @@ impl Type {
     }
 
     /// Default value for implicit return values at end of scripts.
-    /// Only Int pushes 0; everything else (including Boolean) pushes -1.
+    /// Integer values, including colours, push 0. IDs and booleans push -1.
     pub fn default_return_value(&self) -> i32 {
         match self {
             Type::Int => 0,
@@ -247,6 +253,12 @@ impl Type {
             "long" => Some(Type::Long),
             "char" => Some(Type::Char),
             "colour" | "color" | "rgb" => Some(Type::Colour),
+            "argb" => Some(Type::Argb),
+            "rgb15" => Some(Type::Rgb15),
+            "hsl" => Some(Type::Hsl),
+            "hsl32" => Some(Type::Hsl32),
+            "gray12" => Some(Type::Gray12),
+            "colourindex" => Some(Type::ColourIndex),
             "clanforumqfc" => Some(Type::ClanForumQfc),
             "intarray" => Some(Type::IntArray),
             "key" => Some(Type::Key),
@@ -351,12 +363,23 @@ impl Type {
         }
     }
 
-    /// An int that only differs in how its values print: declarations say `int`.
-    pub fn is_int_kind(&self) -> bool {
+    /// A colour whose channels can be decoded without looking up a palette.
+    pub fn is_colour(&self) -> bool {
         matches!(
             self,
-            Type::Colour
-                | Type::Key
+            Type::Colour | Type::Argb | Type::Rgb15 | Type::Hsl | Type::Hsl32 | Type::Gray12
+        )
+    }
+
+    /// A specialised integer with the same storage and defaults as `int`.
+    pub fn is_int_kind(&self) -> bool {
+        self.is_colour() || *self == Type::ColourIndex || self.declared_as_int()
+    }
+
+    fn declared_as_int(&self) -> bool {
+        matches!(
+            self,
+            Type::Key
                 | Type::ChatType
                 | Type::ChatFilter
                 | Type::WindowMode
@@ -373,7 +396,7 @@ impl Type {
 
     /// The name a declaration of this type gives.
     pub fn declared_name(&self) -> &'static str {
-        if self.is_int_kind() {
+        if self.declared_as_int() {
             "int"
         } else {
             self.name()
@@ -389,6 +412,12 @@ impl Type {
             Type::Long => "long",
             Type::Char => "char",
             Type::Colour => "colour",
+            Type::Argb => "argb",
+            Type::Rgb15 => "rgb15",
+            Type::Hsl => "hsl",
+            Type::Hsl32 => "hsl32",
+            Type::Gray12 => "gray12",
+            Type::ColourIndex => "colourindex",
             Type::ClanForumQfc => "clanforumqfc",
             Type::IntArray => "intarray",
             Type::Key => "key",
@@ -512,6 +541,13 @@ impl Type {
             "def_string",
             "def_long",
             "def_char",
+            "def_colour",
+            "def_argb",
+            "def_rgb15",
+            "def_hsl",
+            "def_hsl32",
+            "def_gray12",
+            "def_colourindex",
             "def_coord",
             "def_loc",
             "def_npc",

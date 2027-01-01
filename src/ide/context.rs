@@ -194,9 +194,18 @@ impl Context<'_> {
             self.expression(op + 1..range.end, None, depth + 1);
             return;
         }
-        if let Some(op) = self.find(range.clone(), &[Kind::Equals, Kind::ComparisonOperator]) {
+        if let Some(op) = self.find(
+            range.clone(),
+            &[Kind::Equals, Kind::ComparisonOperator, Kind::Not],
+        ) && (self.kind(op) != Kind::Not || op > range.start)
+        {
             let left = range.start..op;
-            let right = op + 1..range.end;
+            // RuneScript spells inequality both `!` and `!=`.
+            let mut start = op + 1;
+            if self.kind(op) == Kind::Not && start < range.end && self.kind(start) == Kind::Equals {
+                start += 1;
+            }
+            let right = start..range.end;
             if self.find(left.clone(), &[Kind::Comma]).is_some() {
                 let mut types = Vec::new();
                 let mut start = left.start;
@@ -232,7 +241,9 @@ impl Context<'_> {
                         .collect::<Vec<_>>();
                     self.arguments(i + 2..end, &types, None, depth + 1);
                 } else {
-                    self.expression(i + 2..end, expected, depth + 1);
+                    // A calc's result type doesn't describe its operands.
+                    let hint = expected.filter(|_| self.kind(i) != Kind::Calc);
+                    self.expression(i + 2..end, hint, depth + 1);
                 }
                 i = end + 1;
             } else {

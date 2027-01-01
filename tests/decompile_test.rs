@@ -905,17 +905,26 @@ fn roundtrip_command_uses(source: &str) -> (Vec<Type>, String) {
     let format = Format::parse(
         "0=PushConstantInt\n6=Branch\n7=BranchNot\n21=Return\n33=PushIntLocal\n\
          86=BranchIfTrue\n87=BranchIfFalse\n9001=as_boolean\n9002=as_chatfilter\n\
-         9003=as_intbool\n9004=as_integer\n",
+         9003=as_intbool\n9004=as_integer\n9005=as_rgb\n9006=as_argb\n9007=as_rgb15\n\
+         9008=as_hsl\n9009=as_hsl32\n9010=as_gray12\n9011=as_index\n",
     )
     .unwrap();
     let mut registry = SymbolRegistry::new();
     registry.register_constant("false".into(), Type::Int, Some(0), None);
     registry.register_constant("true".into(), Type::Int, Some(1), None);
+    registry.register_constant("blue".into(), Type::Colour, Some(255), None);
     let commands = [
         ("as_boolean", 9001, Type::Boolean),
         ("as_chatfilter", 9002, Type::ChatFilter),
         ("as_intbool", 9003, Type::IntBool),
         ("as_integer", 9004, Type::Int),
+        ("as_rgb", 9005, Type::Colour),
+        ("as_argb", 9006, Type::Argb),
+        ("as_rgb15", 9007, Type::Rgb15),
+        ("as_hsl", 9008, Type::Hsl),
+        ("as_hsl32", 9009, Type::Hsl32),
+        ("as_gray12", 9010, Type::Gray12),
+        ("as_index", 9011, Type::ColourIndex),
     ]
     .into_iter()
     .map(|(name, opcode, ty)| {
@@ -1264,9 +1273,37 @@ fn default_values_distinguish_integer_and_boolean_slots() {
 }
 
 #[test]
+fn numeric_use_keeps_direct_colour_evidence_local() {
+    let (params, text) = roundtrip_command_uses(
+        "[proc,value](int $shade)(int)\nas_rgb($shade);\nas_integer($shade);\n\
+         as_rgb(123456);\nas_integer(123456);\nreturn(123456);\n",
+    );
+    assert_eq!(params, [Type::Colour]);
+    assert!(text.ends_with("return(123456);\n"), "{text}");
+}
+
+#[test]
+fn packed_colours_keep_their_encoding_without_typing_unrelated_numbers() {
+    let (params, text) = roundtrip_command_uses(
+        "[proc,value](int $shade, int $slot)(int, int, int)\n\
+         as_hsl($shade);\nas_index($slot);\nas_rgb(255);\nas_argb(-1);\nas_rgb15(255);\n\
+         as_hsl(-2);\nas_hsl32(255);\nas_gray12(15);\nas_index(3);\n\
+         as_rgb(4660);\nas_hsl(4660);\nreturn(4660, 15, 3);\n",
+    );
+    assert_eq!(params, [Type::Hsl, Type::ColourIndex]);
+    assert_eq!(
+        text,
+        "[proc,value](hsl $hsl0, colourindex $colourindex1)(int, int, int)\n\
+         as_hsl($hsl0);\nas_index($colourindex1);\nas_rgb(^blue);\nas_argb(0xffffffff);\nas_rgb15(0x00ff);\n\
+         as_hsl(-2);\nas_hsl32(0x000000ff);\nas_gray12(0x00f);\nas_index(3);\n\
+         as_rgb(0x001234);\nas_hsl(0x1234);\nreturn(4660, 15, 3);\n"
+    );
+}
+
+#[test]
 fn colour_evidence_applies_across_scripts_and_respects_numeric_uses() {
     let format = Format::parse(
-        "0=PushConstantInt\n6=Branch\n8=BranchEquals\n21=Return\n33=PushIntLocal\n\
+        "0=PushConstantInt\n6=Branch\n8=BranchEquals\n21=Return\n33=PushIntLocal\n34=PopIntLocal\n\
          40=GosubWithParams\n91=count\n92=paint\n",
     )
     .unwrap();
@@ -1290,7 +1327,8 @@ fn colour_evidence_applies_across_scripts_and_respects_numeric_uses() {
         "[proc,value]\npaint(~clientscript_3);\npaint(99);\ncount(99);\n\
          [proc,clientscript_3]()(int)\nreturn(1193046);\n\
          [proc,clientscript_4]()(int, int, int)\nreturn(1193046, 99, 987654);\n\
-         [proc,clientscript_5](int $i)(int)\nif ($i = 1) { return(1193046); }\nreturn(987654);\n",
+         [proc,clientscript_5](int $i)(int)\nif ($i = 1) { return(1193046); }\nreturn(987654);\n\
+         [proc,clientscript_6](int $i)\ndef_int $value = 1193046;\npaint($i);\npaint($value);\n",
         Path::new("colours.cs2"),
     )
     .unwrap();
@@ -1316,25 +1354,31 @@ fn colour_evidence_applies_across_scripts_and_respects_numeric_uses() {
         signatures[&4].return_types,
         [Type::Colour, Type::Int, Type::Int]
     );
-    let text = decompile::decompile(
-        &scripts[&4],
-        4,
-        &TestNames,
-        &signatures,
-        &params,
-        &commands,
-        &registry,
-    )
-    .unwrap();
-    assert!(text.contains("(int, int, int)\n"), "{text}");
+    let render = |id| {
+        decompile::decompile(
+            &scripts[&id],
+            id,
+            &TestNames,
+            &signatures,
+            &params,
+            &commands,
+            &registry,
+        )
+        .unwrap()
+    };
+    let text = render(4);
+    assert!(text.contains("(colour, int, int)\n"), "{text}");
     assert!(text.ends_with("return(0x123456, 99, 987654);\n"), "{text}");
+    let text = render(6);
+    assert!(text.contains("(colour $colour0)\n"), "{text}");
+    assert!(text.contains("def_colour $colour1 = 0x123456;"), "{text}");
 }
 
 #[test]
-fn a_declared_coordinate_keeps_its_negative_default() {
+fn declared_return_types_survive_matching_negative_and_zero_defaults() {
     let format = Format::parse("0=PushConstantInt\n21=Return\n").unwrap();
     let source = Source::parse(
-        "[proc,value]()(coord)\nreturn(0_39_44_33_28);",
+        "[proc,value]()(coord, colour)\nreturn(0_39_44_33_28, 0x131414);",
         Path::new("value.cs2"),
     )
     .unwrap();
@@ -1352,7 +1396,23 @@ fn a_declared_coordinate_keeps_its_negative_default() {
         &mut registry,
     )
     .unwrap();
-    assert_eq!(signatures[&1].return_types, [Type::Coord]);
+    assert_eq!(signatures[&1].return_types, [Type::Coord, Type::Colour]);
+    let text = decompile::decompile(
+        &scripts[&1],
+        1,
+        &TestNames,
+        &signatures,
+        &HashMap::new(),
+        &[],
+        &registry,
+    )
+    .unwrap();
+    assert_eq!(
+        text,
+        "[proc,value]()(coord, colour)\nreturn(0_39_44_33_28, 0x131414);\n"
+    );
+    let restored = Source::parse(&text, Path::new("value.cs2")).unwrap();
+    assert_eq!(bytes, restored.compile(&registry, &format).unwrap()[0].1);
 }
 
 #[test]

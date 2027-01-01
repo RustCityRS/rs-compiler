@@ -20,7 +20,7 @@ struct Node {
     kind: BaseVarType,
     ty: Option<Type>,
     conflict: bool,
-    /// Used as a plain number somewhere: an int kind it can't be.
+    /// Numeric use rules out weak type hints, including colours guessed from literals.
     numeric: bool,
     non_int: bool,
     zero_or_one: bool,
@@ -210,7 +210,8 @@ impl Inference<'_> {
             && let Some(ty) = node.ty
             // Chat filters stay numeric in storage, but constrain other inferred types.
             && ty != Type::ChatFilter
-            && !(node.numeric && ty.is_int_kind())
+            // Packed colours also appear in arithmetic that extracts individual channels.
+            && !(node.numeric && ty.is_int_kind() && !ty.is_colour())
         {
             return if ty == Type::NamedObj && node.only_taken {
                 Type::Obj
@@ -225,8 +226,8 @@ impl Inference<'_> {
         }
     }
 
-    // A literal can outlive its callers. Only reuse a colour hint when all
-    // typed uses agree and every literal feeding the value is a known colour.
+    // Only reuse RGB when every typed use agrees. Packed colours and palette
+    // indices need direct evidence since their values overlap ordinary numbers.
     fn infer_colours(&mut self) {
         let mut known = HashMap::new();
         let mut unresolved = Vec::new();
@@ -236,7 +237,8 @@ impl Inference<'_> {
             if node.ty.is_none() && !node.numeric && !node.non_int && !node.conflict {
                 unresolved.push((root, value));
             } else {
-                *known.entry(value).or_insert(true) &= self.ty(root) == Type::Colour;
+                *known.entry(value).or_insert(true) &=
+                    !node.numeric && self.ty(root) == Type::Colour;
             }
         }
         let mut candidates = HashMap::new();
@@ -843,29 +845,18 @@ pub fn named_literal(
     if ty == Type::Boolean && matches!(value, 0 | 1) {
         return Some(Expr::BoolLiteral(value == 1));
     }
-    if matches!(
-        ty,
-        Type::Int
-            | Type::String
-            | Type::Long
-            | Type::Boolean
-            | Type::Char
-            | Type::Coord
-            | Type::Colour
-            | Type::IfType
-            | Type::SetPosH
-            | Type::SetPosV
-            | Type::SetSize
-            | Type::SetTextAlignH
-            | Type::SetTextAlignV
-            | Type::Key
-            | Type::ChatType
-            | Type::ChatFilter
-            | Type::WindowMode
-            | Type::PlatformType
-            | Type::IntBool
-            | Type::IntArray
-    ) {
+    if ty.is_int_kind()
+        || matches!(
+            ty,
+            Type::Int
+                | Type::String
+                | Type::Long
+                | Type::Boolean
+                | Type::Char
+                | Type::Coord
+                | Type::IntArray
+        )
+    {
         return None;
     }
     if value == -1 {
@@ -944,6 +935,21 @@ fn format_expr(
         return;
     }
     if let Expr::IntLiteral(value) = expr {
+        match hint {
+            Some(Type::Argb | Type::Hsl32) => {
+                *expr = Expr::Identifier(format!("0x{value:08x}"));
+                return;
+            }
+            Some(Type::Rgb15 | Type::Hsl | Type::Gray12) => {
+                if *value >= 0 {
+                    let width = if hint == Some(Type::Gray12) { 3 } else { 4 };
+                    *expr = Expr::Identifier(format!("0x{value:0width$x}"));
+                }
+                return;
+            }
+            Some(Type::ColourIndex) => return,
+            _ => {}
+        }
         if *value == -1
             && hint.is_some_and(|ty| {
                 matches!(ty, Type::Coord | Type::Char | Type::Boolean) || ty.is_int_kind()
