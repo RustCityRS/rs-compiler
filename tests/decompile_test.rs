@@ -1264,6 +1264,73 @@ fn default_values_distinguish_integer_and_boolean_slots() {
 }
 
 #[test]
+fn colour_evidence_applies_across_scripts_and_respects_numeric_uses() {
+    let format = Format::parse(
+        "0=PushConstantInt\n6=Branch\n8=BranchEquals\n21=Return\n33=PushIntLocal\n\
+         40=GosubWithParams\n91=count\n92=paint\n",
+    )
+    .unwrap();
+    let commands = clientscript::commands(
+        &format,
+        "[command,count](int $number)\n[command,paint](colour $colour)",
+        Path::new("engine.cs2"),
+    )
+    .unwrap();
+    let mut registry = SymbolRegistry::new();
+    for cmd in &commands {
+        registry.register_command(
+            cmd.name.clone(),
+            cmd.opcode.into(),
+            cmd.params.clone(),
+            vec![],
+        );
+        registry.set_command_behavior(&cmd.name, true, None, None);
+    }
+    let source = Source::parse(
+        "[proc,value]\npaint(~clientscript_3);\npaint(99);\ncount(99);\n\
+         [proc,clientscript_3]()(int)\nreturn(1193046);\n\
+         [proc,clientscript_4]()(int, int, int)\nreturn(1193046, 99, 987654);\n\
+         [proc,clientscript_5](int $i)(int)\nif ($i = 1) { return(1193046); }\nreturn(987654);\n",
+        Path::new("colours.cs2"),
+    )
+    .unwrap();
+    clientscript::register(
+        &source.file,
+        &HashMap::from([("value".into(), 1)]),
+        &mut registry,
+    )
+    .unwrap();
+    let scripts = source
+        .compile(&registry, &format)
+        .unwrap()
+        .into_iter()
+        .map(|(id, bytes)| (id as u32, Script::decode(&bytes, &format).unwrap()))
+        .collect();
+    let params = HashMap::new();
+    let signatures =
+        decompile::infer_signatures(&scripts, &[], &TestNames, &params, &commands, &mut registry)
+            .unwrap();
+    assert_eq!(signatures[&3].return_types, [Type::Colour]);
+    assert_eq!(signatures[&5].return_types, [Type::Int]);
+    assert_eq!(
+        signatures[&4].return_types,
+        [Type::Colour, Type::Int, Type::Int]
+    );
+    let text = decompile::decompile(
+        &scripts[&4],
+        4,
+        &TestNames,
+        &signatures,
+        &params,
+        &commands,
+        &registry,
+    )
+    .unwrap();
+    assert!(text.contains("(int, int, int)\n"), "{text}");
+    assert!(text.ends_with("return(0x123456, 99, 987654);\n"), "{text}");
+}
+
+#[test]
 fn a_declared_coordinate_keeps_its_negative_default() {
     let format = Format::parse("0=PushConstantInt\n21=Return\n").unwrap();
     let source = Source::parse(

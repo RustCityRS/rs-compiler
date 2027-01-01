@@ -12,6 +12,7 @@ use crate::symbol::{SymbolKind, SymbolRegistry, SymbolTable};
 use crate::token::Kind;
 use crate::types::{BaseVarType, Type};
 use std::collections::HashMap;
+use std::mem;
 use std::path::PathBuf;
 
 struct Node {
@@ -104,6 +105,7 @@ fn wire_proc_hints(
 struct Inference<'a> {
     registry: &'a SymbolRegistry,
     nodes: Vec<Node>,
+    literals: Vec<(usize, i32)>,
     scopes: HashMap<String, Scope>,
     vars: HashMap<String, usize>,
     orders: HashMap<String, Vec<BaseVarType>>,
@@ -223,6 +225,31 @@ impl Inference<'_> {
         }
     }
 
+    // A literal can outlive its callers. Only reuse a colour hint when all
+    // typed uses agree and every literal feeding the value is a known colour.
+    fn infer_colours(&mut self) {
+        let mut known = HashMap::new();
+        let mut unresolved = Vec::new();
+        for (id, value) in mem::take(&mut self.literals) {
+            let root = self.root(id);
+            let node = &self.nodes[root];
+            if node.ty.is_none() && !node.numeric && !node.non_int && !node.conflict {
+                unresolved.push((root, value));
+            } else {
+                *known.entry(value).or_insert(true) &= self.ty(root) == Type::Colour;
+            }
+        }
+        let mut candidates = HashMap::new();
+        for (root, value) in unresolved {
+            *candidates.entry(root).or_insert(true) &= known.get(&value) == Some(&true);
+        }
+        for (root, colour) in candidates {
+            if colour {
+                self.nodes[root].ty = Some(Type::Colour);
+            }
+        }
+    }
+
     fn declarations(&mut self, body: &[Statement], scope: &mut Scope) {
         for statement in body {
             match statement {
@@ -307,6 +334,7 @@ impl Inference<'_> {
             Expr::LocalVar(name, _) => scope.locals.get(name).copied().into_iter().collect(),
             Expr::IntLiteral(value) => {
                 let id = self.node(hint.unwrap_or(Type::Int));
+                self.literals.push((id, *value));
                 self.nodes[id].zero_or_one = matches!(value, 0 | 1);
                 self.nodes[id].not_boolean = !self.nodes[id].zero_or_one;
                 vec![id]
@@ -654,6 +682,7 @@ pub fn infer(
     let mut inference = Inference {
         registry,
         nodes: Vec::new(),
+        literals: Vec::new(),
         scopes: HashMap::new(),
         vars: HashMap::new(),
         orders: HashMap::new(),
@@ -741,6 +770,7 @@ pub fn infer(
             inference.bind(&values, &callee.params);
         }
     }
+    inference.infer_colours();
     let vars: Vec<_> = inference
         .vars
         .iter()
