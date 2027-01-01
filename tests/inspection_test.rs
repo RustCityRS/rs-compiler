@@ -51,7 +51,7 @@ fn broad_code_selections_inspect_the_whole_containing_script() {
             report
                 .instructions
                 .iter()
-                .any(|row| row.mnemonic == "PopIntLocal")
+                .any(|row| row.mnemonic == "SetIntLocal" && row.operand == "1, 0")
         );
         assert!(
             report
@@ -66,6 +66,82 @@ fn broad_code_selections_inspect_the_whole_containing_script() {
     assert!(!call.whole_script);
     assert_eq!(call.call, "mes");
     assert_eq!(call.instructions.len(), 2);
+}
+
+#[test]
+fn a_nested_call_can_share_a_fused_push_with_its_caller() {
+    let mut registry = registry(vec![]);
+    registry.register_command("outer".into(), 9000, vec![Type::Int, Type::Int], vec![]);
+    registry.register_command("inner".into(), 9001, vec![Type::Int], vec![Type::Int]);
+    let source = "[proc,main]\ndef_int $x = 1;\nouter(7, inner(8));";
+    let inspect = |name: &str, client| {
+        let pos = source.find(name).unwrap();
+        inspect_call(source, Path::new("main.gs2"), pos..pos, &registry, client)
+            .unwrap()
+            .unwrap()
+    };
+
+    let inner = inspect("inner", false);
+    assert_eq!(inner.instructions.len(), 2);
+    let pair = &inner.instructions[0];
+    assert_eq!(pair.pc, 1);
+    assert_eq!(pair.mnemonic, "PushConstantIntPair");
+    assert_eq!(pair.operand, "7, 8");
+    assert_eq!(pair.effect.unwrap().pushes, [2, 0, 0]);
+    assert_eq!(inner.instructions[1].mnemonic, "inner");
+    assert_eq!(inner.net, Some([1, 0, 0]));
+
+    let outer = inspect("outer", false);
+    assert_eq!(outer.instructions.len(), 3);
+    assert_eq!(outer.net, Some([0; 3]));
+
+    let client = inspect("inner", true);
+    assert_eq!(client.instructions[0].pc, 3);
+    assert_eq!(client.instructions[0].mnemonic, "PushConstantInt");
+    assert_eq!(client.instructions[0].operand, "8");
+    assert_eq!(client.net, inner.net);
+}
+
+#[test]
+fn selected_calls_show_folded_strings_at_their_emitted_pcs() {
+    let mut registry = registry(vec![]);
+    registry.register_command("mes".into(), 9000, vec![Type::String], vec![]);
+    let source = "[proc,main]\nmes(\"<p,neutral>Hello.\");\nmes(\"next\");";
+    let pos = source.find("mes").unwrap();
+    let call = inspect_call(source, Path::new("main.ls2"), pos..pos, &registry, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(call.instructions.len(), 2);
+    let push = &call.instructions[0];
+    assert_eq!(push.mnemonic, "PushConstantString");
+    assert_eq!(push.operand, "\"<p,neutral>Hello.\"");
+    assert_eq!(push.effect.unwrap().pushes, [0, 1, 0]);
+    assert_eq!(call.instructions[1].pc, 1);
+    assert_eq!(call.instructions[1].mnemonic, "mes");
+    assert_eq!(call.net, Some([0; 3]));
+}
+
+#[test]
+fn switch_and_jump_targets_use_emitted_pcs() {
+    let source =
+        "[proc,main]\ndef_int $x = 1;\nswitch_int ($x) {\ncase 7 : $x = 2;\ncase 8 : $x = 3;\n}";
+    let script = inspect_code(
+        source,
+        Path::new("main.rs2"),
+        0..0,
+        &registry(vec![]),
+        false,
+    )
+    .unwrap()
+    .unwrap();
+    let rows = &script.instructions;
+    assert_eq!(rows[2].mnemonic, "Switch");
+    assert_eq!(rows[2].operand, "7 → 4, 8 → 6");
+    assert_eq!(rows[4].operand, "2, 0");
+    assert_eq!(rows[6].operand, "3, 0");
+    assert_eq!(rows[3].operand, "→ 7");
+    assert_eq!(rows[5].operand, "→ 7");
+    assert_eq!(rows[7].mnemonic, "Return");
 }
 
 #[test]

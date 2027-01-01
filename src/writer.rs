@@ -1,11 +1,11 @@
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::Path;
 
-use crate::bytecode::{CompiledScript, Instruction, Opcode, Operand};
-use crate::opcodes::{self, is_large_operand};
+use crate::bytecode::{CompiledScript, Opcode, Operand};
+use crate::opcodes::is_large_operand;
+use crate::selection::{ServerCode, ServerInstruction, select_server};
 use crate::types::Type;
 
 // ── CS2 Neptune binary format constants ────────────────────────────────────
@@ -73,92 +73,6 @@ fn encode_rs2_string(s: &str) -> Vec<u8> {
 
 // ── Script binary encoder ───────────────────────────────────────────────────
 
-struct ServerInstruction {
-    opcode: u16,
-    constant: Option<i32>,
-    operand: Operand,
-}
-
-impl ServerInstruction {
-    fn single(opcode: Opcode, operand: Operand) -> Self {
-        Self {
-            opcode: opcode as u16,
-            constant: None,
-            operand,
-        }
-    }
-
-    fn fuse(value: i32, next: &Instruction) -> Option<Self> {
-        let opcode = match (&next.opcode, &next.operand) {
-            (Opcode::PushConstantInt, Operand::Int(_)) => opcodes::PUSH_CONSTANT_INT_PAIR,
-            (Opcode::PopIntLocal, Operand::Int(_)) => opcodes::SET_INT_LOCAL,
-            (Opcode::BranchNot, Operand::JumpTarget(_)) => opcodes::BRANCH_NOT_CONSTANT,
-            (Opcode::BranchEquals, Operand::JumpTarget(_)) => opcodes::BRANCH_EQUALS_CONSTANT,
-            (Opcode::BranchLessThan, Operand::JumpTarget(_)) => opcodes::BRANCH_LESS_THAN_CONSTANT,
-            (Opcode::BranchGreaterThan, Operand::JumpTarget(_)) => {
-                opcodes::BRANCH_GREATER_THAN_CONSTANT
-            }
-            (Opcode::BranchLessThanOrEquals, Operand::JumpTarget(_)) => {
-                opcodes::BRANCH_LESS_THAN_OR_EQUALS_CONSTANT
-            }
-            (Opcode::BranchGreaterThanOrEquals, Operand::JumpTarget(_)) => {
-                opcodes::BRANCH_GREATER_THAN_OR_EQUALS_CONSTANT
-            }
-            _ => return None,
-        };
-        Some(Self {
-            opcode,
-            constant: Some(value),
-            operand: next.operand.clone(),
-        })
-    }
-
-    fn invert_branch(&mut self, target: usize) -> bool {
-        self.opcode = match self.opcode {
-            opcodes::BRANCH_EQUALS => opcodes::BRANCH_NOT,
-            opcodes::BRANCH_NOT => opcodes::BRANCH_EQUALS,
-            opcodes::BRANCH_LESS_THAN => opcodes::BRANCH_GREATER_THAN_OR_EQUALS,
-            opcodes::BRANCH_GREATER_THAN_OR_EQUALS => opcodes::BRANCH_LESS_THAN,
-            opcodes::BRANCH_GREATER_THAN => opcodes::BRANCH_LESS_THAN_OR_EQUALS,
-            opcodes::BRANCH_LESS_THAN_OR_EQUALS => opcodes::BRANCH_GREATER_THAN,
-            opcodes::BRANCH_EQUALS_CONSTANT => opcodes::BRANCH_NOT_CONSTANT,
-            opcodes::BRANCH_NOT_CONSTANT => opcodes::BRANCH_EQUALS_CONSTANT,
-            opcodes::BRANCH_LESS_THAN_CONSTANT => opcodes::BRANCH_GREATER_THAN_OR_EQUALS_CONSTANT,
-            opcodes::BRANCH_GREATER_THAN_OR_EQUALS_CONSTANT => opcodes::BRANCH_LESS_THAN_CONSTANT,
-            opcodes::BRANCH_GREATER_THAN_CONSTANT => opcodes::BRANCH_LESS_THAN_OR_EQUALS_CONSTANT,
-            opcodes::BRANCH_LESS_THAN_OR_EQUALS_CONSTANT => opcodes::BRANCH_GREATER_THAN_CONSTANT,
-            _ => return false,
-        };
-        self.operand = Operand::JumpTarget(target);
-        true
-    }
-}
-
-fn join_literals(instructions: &[ServerInstruction], strings: &[Cow<'_, str>]) -> Option<String> {
-    let mut joined = String::new();
-    for instr in instructions {
-        let (opcodes::PUSH_CONSTANT_STRING, Operand::Str(index)) = (instr.opcode, &instr.operand)
-        else {
-            return None;
-        };
-        joined.push_str(&strings[*index as usize]);
-    }
-    Some(joined)
-}
-
-fn jump_targets(script: &CompiledScript) -> Vec<bool> {
-    let mut targets = vec![false; script.instructions.len() + 1];
-    for instr in &script.instructions {
-        if let Operand::JumpTarget(target) = instr.operand {
-            targets[target] = true;
-        }
-    }
-    for &(_, target) in script.switch_tables.iter().flatten() {
-        targets[target] = true;
-    }
-    targets
-}
-
 /// Encode a single script for the server, resolving all PCs after instruction selection.
 ///
 /// ```text
@@ -171,92 +85,12 @@ fn jump_targets(script: &CompiledScript) -> Vec<bool> {
 ///   [last2]   trailerLen(u16)
 /// ```
 pub fn encode_script(script: &CompiledScript) -> Vec<u8> {
-    let targets = jump_targets(script);
-    let mut instructions: Vec<ServerInstruction> = Vec::with_capacity(script.instructions.len());
-    let mut strings: Vec<_> = script
-        .strings
-        .iter()
-        .map(|s| Cow::Borrowed(s.as_ref()))
-        .collect();
-    let mut positions = Vec::with_capacity(script.instructions.len() + 1);
-    let mut line_table: Vec<(i32, i32)> = Vec::new();
-
-    // Never combine across an entry point or a source-line change.
-    let mut block_start = 0;
-    for (index, instr) in script.instructions.iter().enumerate() {
-        let pc = instructions.len();
-        positions.push(pc);
-        if targets[index] {
-            block_start = pc;
-        }
-        if instr.opcode == Opcode::LineNumber {
-            let Operand::Int(line) = instr.operand else {
-                continue;
-            };
-            match line_table.last_mut() {
-                Some((last_pc, last_line)) if *last_pc == pc as i32 => *last_line = line,
-                Some((_, last_line)) if *last_line == line => continue,
-                _ => line_table.push((pc as i32, line)),
-            }
-            block_start = pc;
-            continue;
-        }
-
-        if let (Opcode::JoinString, Operand::StringCount(count)) = (instr.opcode, &instr.operand)
-            && *count >= 2
-            && let Some(start) = pc.checked_sub(*count as usize)
-            && start >= block_start
-            && let Some(joined) = join_literals(&instructions[start..], &strings)
-        {
-            instructions.truncate(start);
-            positions[index] = start;
-            instructions.push(ServerInstruction::single(
-                Opcode::PushConstantString,
-                Operand::Str(strings.len() as u32),
-            ));
-            strings.push(Cow::Owned(joined));
-            continue;
-        }
-
-        if pc > block_start {
-            let previous = &mut instructions[pc - 1];
-            if let (opcodes::PUSH_CONSTANT_INT, Operand::Int(value)) =
-                (previous.opcode, &previous.operand)
-                && let Some(pair) = ServerInstruction::fuse(*value, instr)
-            {
-                positions[index] = pc - 1;
-                *previous = pair;
-                continue;
-            }
-
-            // If the true path skips only this jump, let it fall through instead.
-            if let (Opcode::Branch, Operand::JumpTarget(otherwise)) = (instr.opcode, &instr.operand)
-                && let Operand::JumpTarget(body) = previous.operand
-                && script
-                    .instructions
-                    .get(index + 1..body)
-                    .is_some_and(|gap| gap.iter().all(|i| i.opcode == Opcode::LineNumber))
-                && previous.invert_branch(*otherwise)
-            {
-                positions[index] = pc - 1;
-                continue;
-            }
-        }
-
-        if matches!(instr.opcode, Opcode::BranchIfTrue | Opcode::BranchIfFalse) {
-            instructions.push(ServerInstruction {
-                opcode: opcodes::BRANCH_EQUALS_CONSTANT,
-                constant: Some(i32::from(instr.opcode == Opcode::BranchIfTrue)),
-                operand: instr.operand.clone(),
-            });
-        } else {
-            instructions.push(ServerInstruction::single(
-                instr.opcode,
-                instr.operand.clone(),
-            ));
-        }
-    }
-    positions.push(instructions.len());
+    let ServerCode {
+        instructions,
+        strings,
+        positions,
+        line_table,
+    } = select_server(script);
     let relative = |target: usize, pc: usize| positions[target] as i32 - pc as i32 - 1;
 
     let mut buf: Vec<u8> = Vec::new();
@@ -294,20 +128,24 @@ pub fn encode_script(script: &CompiledScript) -> Vec<u8> {
     // ── instructions ──────────────────────────────────────────────────────
     let mut switches = Vec::new();
     for (pc, instr) in instructions.iter().enumerate() {
-        if instr.opcode == Opcode::Command as u16 {
-            let packed = match instr.operand {
-                Operand::Int(value) => value,
-                _ => 0,
-            };
-            buf.extend_from_slice(&(packed as u16).to_be_bytes());
-            buf.push((packed >> 16) as u8);
-            continue;
-        }
-        buf.extend_from_slice(&instr.opcode.to_be_bytes());
-        if let Some(constant) = instr.constant {
+        let (opcode, constant) = match instr {
+            ServerInstruction::Single(instruction) if instruction.opcode == Opcode::Command => {
+                let packed = match instruction.operand {
+                    Operand::Int(value) => value,
+                    _ => 0,
+                };
+                buf.extend_from_slice(&(packed as u16).to_be_bytes());
+                buf.push((packed >> 16) as u8);
+                continue;
+            }
+            ServerInstruction::Single(instruction) => (instruction.opcode as u16, None),
+            ServerInstruction::Pair(opcode, value, _) => (*opcode as u16, Some(value)),
+        };
+        buf.extend_from_slice(&opcode.to_be_bytes());
+        if let Some(constant) = constant {
             buf.extend_from_slice(&constant.to_be_bytes());
         }
-        let operand = match instr.operand {
+        let operand = match *instr.operand() {
             Operand::None => 0,
             Operand::Int(value) => value,
             Operand::Long(value) => value as i32,
@@ -324,7 +162,7 @@ pub fn encode_script(script: &CompiledScript) -> Vec<u8> {
             Operand::StringCount(count) => count as i32,
             Operand::ArrayDef(id, ty) => (id << 16) | i32::from(ty),
         };
-        if instr.constant.is_some() || is_large_operand(instr.opcode) {
+        if constant.is_some() || is_large_operand(opcode) {
             buf.extend_from_slice(&operand.to_be_bytes());
         } else {
             buf.push(operand as u8);

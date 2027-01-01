@@ -604,6 +604,53 @@ fn bytecode_header_lenses_work_before_analysis_and_reject_stale_versions() {
 }
 
 #[test]
+fn bytecode_inspector_reports_fused_server_instructions() {
+    let mut server = Server::new(None, None);
+    let text = "[proc,example]()(int, int)\ndef_int $x = 42;\nif ($x = 7) { return(1, 2); }\nreturn(3, 4);\n";
+    server
+        .handle(
+            "initialize",
+            &json!({"initializationOptions":{
+                "target":"rune","sources":[{"uri":"mem:fused","languageId":"rs2","text":text}]
+            }}),
+        )
+        .unwrap();
+    let start = json!({"line":0,"character":0});
+    let report = server
+        .request(
+            "workspace/executeCommand",
+            &json!({
+                "command":"runec.inspectBytecode","arguments":[{
+                    "textDocument":{"uri":"mem:fused"},"range":{"start":start,"end":start}
+                }]
+            }),
+        )
+        .unwrap();
+    let rows = report["instructions"].as_array().unwrap();
+    let markdown = report["markdown"].as_str().unwrap();
+    assert_eq!(rows.len(), 9);
+    for (pc, name, operand, pops, pushes) in [
+        (0, "SetIntLocal", "42, 0", 0, 0),
+        (2, "BranchNotConstant", "7, → 5", 1, 0),
+        (3, "PushConstantIntPair", "1, 2", 0, 2),
+        (5, "PushConstantIntPair", "3, 4", 0, 2),
+        (7, "PushConstantIntPair", "0, 0", 0, 2),
+    ] {
+        let row = &rows[pc];
+        assert_eq!(row["pc"], pc);
+        assert_eq!(row["instruction"], name);
+        assert_eq!(row["operand"], operand);
+        assert_eq!(
+            row["stackEffect"],
+            json!({"pops":[pops,0,0],"pushes":[pushes,0,0]})
+        );
+        assert!(markdown.contains(&format!(
+            "| {pc} | {name} | {operand} | {pops} → {pushes} |"
+        )));
+    }
+}
+
+#[test]
 fn bytecode_inspector_is_available_while_paused_and_never_applies_an_edit() {
     let mut server = Server::new(None, None);
     let initialized = server.handle("initialize", &json!({

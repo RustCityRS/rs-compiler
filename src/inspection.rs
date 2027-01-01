@@ -4,6 +4,7 @@ use crate::compiler::Compiler;
 use crate::ide::highlighting::interpolations;
 use crate::lexer::Lexer;
 use crate::parser::{Expr, ScriptDeclaration, ScriptFile, Statement, StringPart};
+use crate::selection::{PairOpcode, ServerCode, ServerInstruction, select_server};
 use crate::symbol::{SymbolKind, SymbolRegistry};
 use crate::text::LineIndex;
 use crate::token::Kind;
@@ -22,6 +23,21 @@ pub struct StackEffect {
 }
 
 impl StackEffect {
+    fn pair(opcode: PairOpcode) -> Self {
+        match opcode {
+            PairOpcode::PushConstantIntPair => Self {
+                pops: [0; 3],
+                pushes: [2, 0, 0],
+            },
+            PairOpcode::SetIntLocal => Self::default(),
+            // The comparison constant is part of the instruction.
+            _ => Self {
+                pops: [1, 0, 0],
+                pushes: [0; 3],
+            },
+        }
+    }
+
     fn signature(params: &[Type], returns: &[Type]) -> Self {
         fn counts(types: &[Type]) -> [usize; 3] {
             let mut counts = [0; 3];
@@ -204,16 +220,16 @@ fn inspect_script(
             ))
         })
         .collect();
-    let mut positions = Vec::with_capacity(compiled.instructions.len() + 1);
-    let mut pc = 0;
-    for instruction in &compiled.instructions {
-        positions.push(pc);
-        if instruction.opcode != Opcode::LineNumber {
-            pc += 1;
-        }
-    }
-    positions.push(pc);
-    let mut instructions = Vec::new();
+    // Select the entire script so calls keep their real PCs and branch targets.
+    let server = (!client).then(|| select_server(&compiled));
+    let client_positions;
+    let positions = if let Some(code) = &server {
+        &code.positions
+    } else {
+        client_positions = client_positions_for(&compiled);
+        &client_positions
+    };
+    let mut instructions: Vec<InspectedInstruction> = Vec::new();
     let mut net = Some([0i64; 3]);
     for index in selected_instructions {
         let instruction = &compiled.instructions[index];
@@ -224,6 +240,8 @@ fn inspect_script(
             .get(&index)
             .copied()
             .unwrap_or_else(|| instruction_effect(instruction, registry));
+        // A fused push can straddle the start of a nested call. Show the full
+        // instruction once, but count only the selected arguments in the net.
         if let (Some(total), Some(effect)) = (&mut net, effect) {
             for (i, total) in total.iter_mut().enumerate() {
                 *total += effect.pushes[i] as i64 - effect.pops[i] as i64;
@@ -238,9 +256,28 @@ fn inspect_script(
         {
             net = None;
         }
-        let (mnemonic, operand) = display_instruction(&compiled, instruction, &positions, registry);
+        let pc = positions[index];
+        if instructions.last().is_some_and(|row| row.pc == pc) {
+            continue;
+        }
+        let emitted = match server.as_ref().map(|code| &code.instructions[pc]) {
+            Some(ServerInstruction::Pair(opcode, constant, second)) => {
+                let operand = display_operand(second, &compiled, positions, server.as_ref());
+                instructions.push(InspectedInstruction {
+                    pc,
+                    mnemonic: format!("{opcode:?}"),
+                    operand: format!("{constant}, {operand}"),
+                    effect: Some(StackEffect::pair(*opcode)),
+                });
+                continue;
+            }
+            Some(ServerInstruction::Single(single)) => single,
+            None => instruction,
+        };
+        let (mnemonic, operand) =
+            display_instruction(&compiled, emitted, positions, registry, server.as_ref());
         instructions.push(InspectedInstruction {
-            pc: positions[index],
+            pc,
             mnemonic,
             operand,
             effect,
@@ -801,11 +838,25 @@ fn command_symbol<'a>(
         })
 }
 
+fn client_positions_for(script: &CompiledScript) -> Vec<usize> {
+    let mut positions = Vec::with_capacity(script.instructions.len() + 1);
+    let mut pc = 0;
+    for instruction in &script.instructions {
+        positions.push(pc);
+        if instruction.opcode != Opcode::LineNumber {
+            pc += 1;
+        }
+    }
+    positions.push(pc);
+    positions
+}
+
 fn display_instruction(
     script: &CompiledScript,
     instruction: &Instruction,
     positions: &[usize],
     registry: &SymbolRegistry,
+    server: Option<&ServerCode<'_>>,
 ) -> (String, String) {
     if instruction.opcode == Opcode::Raw
         && let Operand::Long(encoded) = instruction.operand
@@ -830,24 +881,37 @@ fn display_instruction(
             ),
         );
     }
-    let operand = match &instruction.operand {
+    let operand = display_operand(&instruction.operand, script, positions, server);
+    (format!("{:?}", instruction.opcode), operand)
+}
+
+fn display_operand(
+    operand: &Operand,
+    script: &CompiledScript,
+    positions: &[usize],
+    server: Option<&ServerCode<'_>>,
+) -> String {
+    match operand {
         Operand::None => String::new(),
         Operand::Int(value) => value.to_string(),
         Operand::Long(value) => value.to_string(),
-        Operand::Str(index) => format!(
-            "{:?}",
-            script
-                .strings
-                .get(*index as usize)
-                .map(|s| s.as_ref())
-                .unwrap_or("<missing string>")
-        ),
+        Operand::Str(index) => {
+            let value = match server {
+                Some(code) => code.strings.get(*index as usize).map(|s| s.as_ref()),
+                None => script.strings.get(*index as usize).map(|s| s.as_ref()),
+            };
+            format!("{:?}", value.unwrap_or("<missing string>"))
+        }
         Operand::JumpTarget(target) => positions
             .get(*target)
             .map_or_else(|| "unknown target".into(), |pc| format!("→ {pc}")),
+        Operand::SwitchTable(index) if server.is_some() => script.switch_tables[*index as usize]
+            .iter()
+            .map(|&(key, target)| format!("{key} → {}", positions[target]))
+            .collect::<Vec<_>>()
+            .join(", "),
         Operand::SwitchTable(index) => format!("{:?}", script.switch_tables.get(*index as usize)),
         Operand::StringCount(count) => count.to_string(),
         Operand::ArrayDef(slot, kind) => format!("array {slot}, type {}", *kind as char),
-    };
-    (format!("{:?}", instruction.opcode), operand)
+    }
 }

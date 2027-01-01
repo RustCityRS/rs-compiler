@@ -40,4 +40,5 @@ pub use filesystem::{
 };
 
 mod parallel;
+mod selection;
 pub(crate) use parallel::{parallel_chunks, parallel_map, parallel_map_balanced};
