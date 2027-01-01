@@ -727,6 +727,9 @@ fn component_first_calls_preserve_evaluation_order_and_original_bytes() {
             &mut registry,
         )
         .unwrap();
+        if body == "if_settext(~pair());" {
+            assert_eq!(signatures[&2].return_types, [Type::Component, Type::String]);
+        }
         let text = decompile::decompile(
             &scripts[&1],
             1,
@@ -912,6 +915,15 @@ fn conflicting_chat_filter_uses_keep_numeric_storage() {
         "[proc,value](int $value)\nas_boolean($value);\nas_chatfilter($value);",
     );
     assert_eq!(params, [Type::Int]);
+}
+
+#[test]
+fn an_integer_parameter_accepts_a_boolean_result() {
+    let (params, text) = roundtrip_command_uses(
+        "[proc,value](boolean $flag)(boolean)\nas_integer($flag);\nif ($flag = true) { return(true); }\nreturn($flag);",
+    );
+    assert_eq!(params, [Type::Boolean], "{text}");
+    assert!(text.ends_with("return($boolean0);\n"), "{text}");
 }
 
 #[test]
@@ -1124,7 +1136,7 @@ fn a_format_without_bool_branches_compares_with_the_constant() {
 
 fn roundtrip_inferred(source: &str) -> (Vec<Type>, String) {
     let format = Format::parse(
-        "0=PushConstantInt\n1=PushIntLocal\n2=BranchEquals\n3=Branch\n4=Return\n5=BranchIfTrue\n6=BranchIfFalse\n7=BranchNot\n",
+        "0=PushConstantInt\n1=PushIntLocal\n2=BranchEquals\n3=Branch\n4=Return\n5=BranchIfTrue\n6=BranchIfFalse\n7=BranchNot\n8=PopIntLocal\n",
     )
     .unwrap();
     let source = Source::parse(source, Path::new("virtual:input")).unwrap();
@@ -1132,6 +1144,7 @@ fn roundtrip_inferred(source: &str) -> (Vec<Type>, String) {
     let mut registry = SymbolRegistry::new();
     clientscript::register(&source.file, &ids, &mut registry).unwrap();
     let original = source.compile(&registry, &format).unwrap().remove(0).1;
+    let mut registry = SymbolRegistry::new();
     let scripts = HashMap::from([(1, Script::decode(&original, &format).unwrap())]);
     let signatures = decompile::infer_signatures(
         &scripts,
@@ -1162,6 +1175,70 @@ fn roundtrip_inferred(source: &str) -> (Vec<Type>, String) {
 }
 
 #[test]
+fn integer_fallback_precedes_the_compiler_default() {
+    let format = Format::parse("0=PushConstantInt\n21=Return\n").unwrap();
+    let source = Source::parse("[proc,value]()(int)\nreturn(-1);", Path::new("value.cs2")).unwrap();
+    let ids = HashMap::from([("[proc,value]".into(), 1)]);
+    let mut registry = SymbolRegistry::new();
+    clientscript::register(&source.file, &ids, &mut registry).unwrap();
+    let bytes = source.compile(&registry, &format).unwrap().remove(0).1;
+    let script = Script::decode(&bytes, &format).unwrap();
+    assert_eq!(
+        script.operations,
+        [
+            Opcode::PushConstantInt,
+            Opcode::Return,
+            Opcode::PushConstantInt,
+            Opcode::Return
+        ]
+    );
+    assert_eq!(script.int_operands[0], -1);
+    assert_eq!(script.int_operands[2], 0);
+}
+
+#[test]
+fn default_values_distinguish_integer_and_boolean_slots() {
+    let (returns, text) = roundtrip_inferred("[proc,value]()(int, boolean)\nreturn(1, true);\n");
+    assert_eq!(returns, [Type::Int, Type::Boolean]);
+    assert_eq!(text, "[proc,value]()(int, boolean)\nreturn(1, true);\n");
+}
+
+#[test]
+fn a_declared_coordinate_keeps_its_negative_default() {
+    let format = Format::parse("0=PushConstantInt\n21=Return\n").unwrap();
+    let source = Source::parse(
+        "[proc,value]()(coord)\nreturn(0_39_44_33_28);",
+        Path::new("value.cs2"),
+    )
+    .unwrap();
+    let ids = HashMap::from([("[proc,value]".into(), 1)]);
+    let mut registry = SymbolRegistry::new();
+    clientscript::register(&source.file, &ids, &mut registry).unwrap();
+    let bytes = source.compile(&registry, &format).unwrap().remove(0).1;
+    let scripts = HashMap::from([(1, Script::decode(&bytes, &format).unwrap())]);
+    let signatures = decompile::infer_signatures(
+        &scripts,
+        &[],
+        &TestNames,
+        &HashMap::new(),
+        &[],
+        &mut registry,
+    )
+    .unwrap();
+    assert_eq!(signatures[&1].return_types, [Type::Coord]);
+}
+
+#[test]
+fn boolean_evidence_flows_through_a_returned_local() {
+    let (returns, text) = roundtrip_inferred(
+        "[proc,value](int $v)(boolean)\ndef_boolean $flag = false;\nif ($v = 1) { $flag = true; }\nreturn($flag);\n",
+    );
+    assert_eq!(returns, [Type::Boolean]);
+    assert!(text.contains("def_boolean $boolean1 = false;"), "{text}");
+    assert!(text.ends_with("return($boolean1);\n"), "{text}");
+}
+
+#[test]
 fn negative_fallback_stays_explicit() {
     let (returns, text) = roundtrip_inferred(
         "[proc,value](int $v)(int)\nif ($v = 1) {\n    return(5);\n}\nreturn(-1);\n",
@@ -1187,5 +1264,5 @@ fn a_written_end_before_the_default_one_stays() {
     let (_, text) = roundtrip_inferred(
         "[proc,value](int $v)(int, int)\nif ($v = 1) {\n    return($v, $v);\n}\nreturn(0, -1);\nreturn(0, 0);\n",
     );
-    assert!(text.contains("return(0, -1);"), "{text}");
+    assert!(text.ends_with("return(0, -1);\nreturn(0, 0);\n"), "{text}");
 }

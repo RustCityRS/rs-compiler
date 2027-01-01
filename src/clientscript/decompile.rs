@@ -1,6 +1,6 @@
 //! Stack reconstruction, type inference and structured source generation.
 //! Cache traversal and name discovery belong to the embedding application.
-pub(crate) mod inference;
+mod inference;
 mod source;
 mod structure;
 pub use source::{

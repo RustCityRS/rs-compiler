@@ -454,7 +454,6 @@ fn switch(
 pub fn generate(
     source: &str,
     locals: &HashMap<String, Type>,
-    keep_end: bool,
     returns: &HashMap<String, usize>,
     names: &dyn Names,
     registry: &SymbolRegistry,
@@ -519,10 +518,8 @@ pub fn generate(
         }
     }
     merge_declarations(&mut script.body);
-    if let Some((Statement::Return { values, .. }, rest)) = script.body.split_last()
-        && !keep_end
-        // Dropped, the end must still be the one the compiler adds back.
-        && !inference::written_end(rest, &script.return_types)
+    if canonical
+        && let Some(Statement::Return { values, .. }) = script.body.last()
         && values.len() == script.return_types.len()
         && values
             .iter()

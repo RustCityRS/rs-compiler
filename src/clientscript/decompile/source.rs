@@ -6,7 +6,7 @@ use crate::clientscript::decode::Script;
 use crate::clientscript::decode::is_branch;
 use crate::clientscript::hooks::{self, HookArg};
 use crate::clientscript::{self, Command, CommandKind};
-use crate::parser::Expr;
+use crate::parser::{Expr, Statement};
 use crate::symbol::{SymbolKind, SymbolRegistry};
 use crate::types::{BaseVarType, Type};
 use anyhow::{Context, Result, bail, ensure};
@@ -87,8 +87,29 @@ pub fn infer_signatures(
             false,
         )
         .with_context(|| format!("Inferring clientscript {id}"))?;
-        let file = clientscript::parse(&text, Path::new("inference.cs2"))
+        let mut file = clientscript::parse(&text, Path::new("inference.cs2"))
             .with_context(|| format!("Parsing inferred clientscript {id}"))?;
+        let script = &mut file.scripts[0];
+        // An uncalled proc can return literal IDs. Its -1 default rules out int,
+        // but only a declaration can distinguish e.g. an object from a graphic.
+        if let Some(Statement::Return { values, .. }) = script.body.last()
+            && let Some(SymbolKind::Script { return_types, .. }) = registry
+                .lookup_script_by_trigger(&script.trigger, &script.name)
+                .map(|symbol| &symbol.kind)
+            && return_types.len() == script.return_types.len()
+        {
+            for ((ty, value), &declared) in
+                script.return_types.iter_mut().zip(values).zip(return_types)
+            {
+                if *ty == Type::Int
+                    && matches!(value, Expr::IntLiteral(-1))
+                    && declared.base_type() == BaseVarType::Integer
+                    && declared.to_char() != 'i'
+                {
+                    *ty = declared;
+                }
+            }
+        }
         clientscript::register(&file, &ids, registry)?;
         files.push((id, file));
     }
@@ -210,20 +231,22 @@ pub fn signatures(scripts: &HashMap<u32, Script>) -> HashMap<u32, Signature> {
         .iter()
         .map(|(&id, script)| {
             let mut returns = [0; 3];
-            let mut return_order = Vec::new();
-            for &opcode in script.operations.iter().rev().skip(1) {
-                let kind = match opcode {
-                    Opcode::PushConstantInt | Opcode::PushIntLocal => 0,
-                    Opcode::PushConstantString | Opcode::PushStringLocal => 1,
-                    Opcode::PushConstantLong | Opcode::PushLongLocal => 2,
+            let mut return_types = Vec::new();
+            let body = script
+                .operations
+                .strip_suffix(&[Opcode::Return])
+                .unwrap_or_default();
+            for &opcode in body.iter().rev() {
+                let ty = match opcode {
+                    Opcode::PushConstantInt | Opcode::PushIntLocal => Type::Int,
+                    Opcode::PushConstantString | Opcode::PushStringLocal => Type::String,
+                    Opcode::PushConstantLong | Opcode::PushLongLocal => Type::Long,
                     _ => break,
                 };
-                returns[kind] += 1;
-                return_order.insert(
-                    0,
-                    [BaseVarType::Integer, BaseVarType::String, BaseVarType::Long][kind],
-                );
+                returns[stack(ty.base_type())] += 1;
+                return_types.push(ty);
             }
+            return_types.reverse();
             (
                 id,
                 Signature {
@@ -233,7 +256,8 @@ pub fn signatures(scripts: &HashMap<u32, Script>) -> HashMap<u32, Signature> {
                         script.long_param_count as usize,
                     ],
                     returns,
-                    return_order,
+                    return_order: return_types.iter().map(Type::base_type).collect(),
+                    return_types,
                     ..Signature::default()
                 },
             )
@@ -383,18 +407,7 @@ fn decompile_source(
         };
         params.push(format!("{ty} ${}{slot}", base_names[kind]));
     }
-    let returns: Vec<_> = if sig.return_types.is_empty() {
-        sig.return_order
-            .iter()
-            .map(|kind| match kind {
-                BaseVarType::Integer => "int",
-                BaseVarType::String => "string",
-                BaseVarType::Long => "long",
-            })
-            .collect()
-    } else {
-        sig.return_types.iter().map(Type::name).collect()
-    };
+    let returns: Vec<_> = dc.return_types.iter().map(Type::name).collect();
     out.push_str(&params.join(", "));
     out.push(')');
     if !returns.is_empty() {
@@ -437,17 +450,8 @@ fn decompile_source(
             returns.insert(command.name.clone(), command.returns.len());
         }
     }
-    // Until its types are known, a script's end still shows what they are.
-    structure::generate(
-        &out,
-        &sig.locals,
-        sig.return_types.is_empty() && !sig.return_order.is_empty(),
-        &returns,
-        names,
-        registry,
-        canonical,
-    )
-    .with_context(|| format!("Structuring clientscript {id}"))
+    structure::generate(&out, &sig.locals, &returns, names, registry, canonical)
+        .with_context(|| format!("Structuring clientscript {id}"))
 }
 
 fn quote(text: &str) -> String {

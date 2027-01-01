@@ -21,6 +21,9 @@ struct Node {
     conflict: bool,
     /// Used as a plain number somewhere: an int kind it can't be.
     numeric: bool,
+    non_int: bool,
+    zero_or_one: bool,
+    not_boolean: bool,
     /// A namedobj only by what takes it: holding one takes being given one.
     only_taken: bool,
 }
@@ -115,6 +118,9 @@ impl Inference<'_> {
             ty: (!matches!(ty, Type::Int | Type::Long)).then_some(ty),
             conflict: false,
             numeric: false,
+            non_int: false,
+            zero_or_one: false,
+            not_boolean: false,
             only_taken: false,
         });
         id
@@ -150,6 +156,9 @@ impl Inference<'_> {
                 .zip(right)
                 .is_some_and(|(a, b)| a != b && !(named(a) && named(b)));
         self.nodes[a].numeric |= self.nodes[b].numeric;
+        self.nodes[a].non_int |= self.nodes[b].non_int;
+        self.nodes[a].zero_or_one |= self.nodes[b].zero_or_one;
+        self.nodes[a].not_boolean |= self.nodes[b].not_boolean;
         self.nodes[a].ty = match (left, right) {
             (Some(Type::NamedObj), Some(Type::Obj)) => Some(Type::Obj),
             _ => left.or(right),
@@ -159,6 +168,15 @@ impl Inference<'_> {
     fn numeric(&mut self, id: usize) {
         let id = self.root(id);
         self.nodes[id].numeric = true;
+        self.nodes[id].not_boolean = true;
+    }
+
+    fn parameter(&mut self, ty: Type) -> usize {
+        let id = self.node(ty);
+        self.nodes[id].only_taken = ty == Type::NamedObj;
+        // An int parameter can take a boolean, even when arithmetic would rule it out.
+        self.nodes[id].numeric = ty == Type::Int;
+        id
     }
 
     fn bind(&mut self, values: &[usize], targets: &[usize]) {
@@ -182,6 +200,10 @@ impl Inference<'_> {
     fn ty(&mut self, id: usize) -> Type {
         let id = self.root(id);
         let node = &self.nodes[id];
+        // A 0/1 literal or comparison only suggests boolean once int and named types are excluded.
+        if node.non_int && node.ty.is_none() && node.zero_or_one && !node.not_boolean {
+            return Type::Boolean;
+        }
         if !node.conflict
             && let Some(ty) = node.ty
             // Chat filters stay numeric in storage, but constrain other inferred types.
@@ -283,6 +305,12 @@ impl Inference<'_> {
     fn expr(&mut self, expr: &Expr, scope: &Scope, hint: Option<Type>) -> Vec<usize> {
         let values = match expr {
             Expr::LocalVar(name, _) => scope.locals.get(name).copied().into_iter().collect(),
+            Expr::IntLiteral(value) => {
+                let id = self.node(hint.unwrap_or(Type::Int));
+                self.nodes[id].zero_or_one = matches!(value, 0 | 1);
+                self.nodes[id].not_boolean = !self.nodes[id].zero_or_one;
+                vec![id]
+            }
             Expr::StringLiteral(_) => vec![self.node(hint.unwrap_or(Type::String))],
             Expr::LongLiteral(_) => vec![self.node(Type::Long)],
             Expr::BoolLiteral(_) => vec![self.node(Type::Boolean)],
@@ -406,14 +434,35 @@ impl Inference<'_> {
                 }
                 let parameters = wire_parameters(self.registry, name, args, &scope.symbols);
                 let hints = stack_hints(self.registry, &parameters, args, &scope.symbols);
-                for (i, arg) in args.iter().enumerate() {
-                    // A hook's own signature calls everything without a type an int.
-                    let hint = hints
-                        .get(i)
-                        .copied()
-                        .flatten()
-                        .filter(|ty| hook.is_none() || *ty != Type::Int);
-                    self.expr(arg, scope, hint);
+                if parameters.len() > args.len() && hook.is_none() {
+                    // One proc can supply several command parameters, one type per stack slot.
+                    let values: Vec<_> = args
+                        .iter()
+                        .zip(hints)
+                        .flat_map(|(arg, hint)| {
+                            self.expr(
+                                arg,
+                                scope,
+                                hint.filter(|_| {
+                                    matches!(arg, Expr::StringLiteral(_) | Expr::NullLiteral)
+                                }),
+                            )
+                        })
+                        .collect();
+                    let targets: Vec<_> = parameters
+                        .into_iter()
+                        .map(|ty| self.parameter(ty))
+                        .collect();
+                    self.bind(&values, &targets);
+                } else {
+                    for (arg, hint) in args.iter().zip(hints) {
+                        // A hook's own signature calls everything without a type an int.
+                        self.expr(
+                            arg,
+                            scope,
+                            hint.filter(|ty| hook.is_none() || *ty != Type::Int),
+                        );
+                    }
                 }
                 command_returns(self.registry, name, args)
                     .into_iter()
@@ -494,16 +543,9 @@ impl Inference<'_> {
             }
             _ => vec![self.node(hint.unwrap_or(Type::Int))],
         };
-        if let Some(ty) = hint
-            && ty != Type::Int
-            && values.len() == 1
-        {
-            let target = self.node(ty);
-            self.nodes[target].only_taken = ty == Type::NamedObj;
-            self.join(values[0], target);
-        }
-        if hint == Some(Type::Int) && values.len() == 1 {
-            self.numeric(values[0]);
+        if let (Some(ty), [value]) = (hint, values.as_slice()) {
+            let target = self.parameter(ty);
+            self.join(*value, target);
         }
         values
     }
@@ -580,67 +622,6 @@ impl Inference<'_> {
     }
 }
 
-/// An explicit fallback replaces the default return the client compiler appends.
-pub(crate) fn written_end(body: &[Statement], return_types: &[Type]) -> bool {
-    match body {
-        [.., Statement::Return { .. }, Statement::Return { .. }] => true,
-        [.., Statement::Return { values, .. }] => {
-            values.len() == return_types.len()
-                && values.iter().zip(return_types).any(|(value, ty)| {
-                    matches!(value, Expr::IntLiteral(-1)) && ty.default_return_value() != -1
-                })
-                && values
-                    .iter()
-                    .zip(return_types)
-                    .all(|(value, ty)| match value {
-                        Expr::IntLiteral(value) => {
-                            *value == -1 || *value == ty.default_return_value()
-                        }
-                        Expr::StringLiteral(value) => value.is_empty(),
-                        Expr::LongLiteral(value) => *value == 0,
-                        _ => false,
-                    })
-        }
-        _ => false,
-    }
-}
-
-pub(crate) fn collect_returns(body: &[Statement], returned: &mut [Vec<Expr>]) {
-    for statement in body {
-        match statement {
-            Statement::Return { values, .. } if values.len() == returned.len() => {
-                for (index, value) in values.iter().enumerate() {
-                    returned[index].push(value.clone());
-                }
-            }
-            Statement::If {
-                body,
-                else_if,
-                else_body,
-                ..
-            } => {
-                collect_returns(body, returned);
-                for (_, body, _) in else_if {
-                    collect_returns(body, returned);
-                }
-                if let Some(body) = else_body {
-                    collect_returns(body, returned);
-                }
-            }
-            Statement::While { body, .. } => collect_returns(body, returned),
-            Statement::Switch { cases, default, .. } => {
-                for case in cases {
-                    collect_returns(&case.body, returned);
-                }
-                if let Some(body) = default {
-                    collect_returns(body, returned);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
 /// The event a hook's value stands for.
 pub fn event_name(value: i32, registry: &SymbolRegistry) -> Option<&str> {
     (i32::MIN + 1..=i32::MIN + 9)
@@ -699,32 +680,24 @@ pub fn infer(
                 },
             );
         }
+        let defaults = match script.body.last() {
+            Some(Statement::Return { values, .. }) => values.as_slice(),
+            _ => &[],
+        };
         scope.returns = script
             .return_types
             .iter()
-            .map(|&ty| inference.node(ty))
+            .enumerate()
+            .map(|(slot, &ty)| {
+                let id = inference.node(ty);
+                inference.nodes[id].non_int =
+                    matches!(defaults.get(slot), Some(Expr::IntLiteral(-1)));
+                inference.nodes[id].not_boolean =
+                    matches!(defaults.get(slot), Some(Expr::IntLiteral(0)));
+                id
+            })
             .collect();
         inference.declarations(&script.body, &mut scope);
-        // A script ends in its type's default value: -1 for all but an int.
-        if let Some(Statement::Return { values, .. }) = script.body.last()
-            && values.len() == scope.returns.len()
-        {
-            let mut returned = vec![Vec::new(); values.len()];
-            collect_returns(&script.body, &mut returned);
-            for (index, value) in values.iter().enumerate() {
-                if matches!(value, Expr::IntLiteral(-1))
-                    && returned[index]
-                        .iter()
-                        .all(|value| matches!(value, Expr::IntLiteral(-1..=1)))
-                    && returned[index]
-                        .iter()
-                        .any(|value| matches!(value, Expr::IntLiteral(0 | 1)))
-                {
-                    let target = inference.node(Type::Boolean);
-                    inference.join(scope.returns[index], target);
-                }
-            }
-        }
         inference
             .scopes
             .insert(format!("{}:{}", script.trigger, script.name), scope);
@@ -733,7 +706,11 @@ pub fn infer(
         let script = &file.scripts[0];
         let key = format!("{}:{}", script.trigger, script.name);
         let scope = inference.scopes[&key].clone();
-        inference.body(&script.body, &scope);
+        let body = match script.body.as_slice() {
+            [body @ .., Statement::Return { .. }] => body,
+            body => body,
+        };
+        inference.body(body, &scope);
     }
     let keys: HashMap<i32, String> = files
         .iter()
@@ -803,7 +780,17 @@ pub fn infer(
                     returns: scope
                         .returns
                         .into_iter()
-                        .map(|id| inference.ty(id))
+                        .enumerate()
+                        .map(|(slot, id)| {
+                            let ty = inference.ty(id);
+                            if let Some(Statement::Return { values, .. }) = script.body.last()
+                                && let Some(Expr::IntLiteral(value)) = values.get(slot)
+                                && ty.default_return_value() != *value
+                            {
+                                return script.return_types[slot];
+                            }
+                            ty
+                        })
                         .collect(),
                     locals: locals
                         .into_iter()

@@ -3,7 +3,6 @@ use crate::arguments::{
     proc_hints, stack_hints, takes_type_keyword,
 };
 use crate::bytecode::*;
-use crate::clientscript::decompile::inference::written_end;
 use crate::clientscript::hooks;
 use crate::parser::*;
 use crate::symbol::{SymbolKind, SymbolRegistry, SymbolTable};
@@ -158,18 +157,16 @@ impl<'a> Compiler<'a> {
             self.compile_statement(stmt, &mut compiled, &mut locals);
         }
 
-        let written_end = written_end(&script.body, &script.return_types);
-        let implicit_return = self.implicit_return && !(self.client && written_end);
-        for ret_type in script.return_types.iter().filter(|_| implicit_return) {
-            match ret_type.base_type() {
-                BaseVarType::Integer => {
-                    compiled.push(Instruction::push_int(ret_type.default_return_value()))
+        if self.implicit_return {
+            for ret_type in &script.return_types {
+                match ret_type.base_type() {
+                    BaseVarType::Integer => {
+                        compiled.push(Instruction::push_int(ret_type.default_return_value()))
+                    }
+                    BaseVarType::String => compiled.push_string(String::new()),
+                    BaseVarType::Long => compiled.push(Instruction::push_long(0)),
                 }
-                BaseVarType::String => compiled.push_string(String::new()),
-                BaseVarType::Long => compiled.push(Instruction::push_long(0)),
             }
-        }
-        if implicit_return {
             compiled.push(Instruction::simple(Opcode::Return));
         }
         for (pc, label) in &self.label_jumps {
