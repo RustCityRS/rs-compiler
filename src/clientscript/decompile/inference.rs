@@ -891,6 +891,19 @@ fn format_expr(
     locals: &SymbolTable,
     canonical: bool,
 ) {
+    if canonical
+        && let Expr::StringLiteral(value) = expr
+        && value.is_empty()
+        && let Some(SymbolKind::Constant {
+            const_type: Type::String,
+            string_value: Some(text),
+            ..
+        }) = registry.lookup_constant("string_empty").map(|s| &s.kind)
+        && text.is_empty()
+    {
+        *expr = Expr::ConstantVar("string_empty".into(), 0);
+        return;
+    }
     if let Expr::BoolLiteral(value) = expr
         && hint != Some(Type::Boolean)
     {
@@ -1038,7 +1051,12 @@ fn format_expr(
                     locals,
                 )
             };
+            let hook_end = hooks::arguments_end(registry, name, args);
             for (i, arg) in args.iter_mut().enumerate() {
+                // Keep the hook signature literal until compact consumes it.
+                if Some(i) == hook_end && matches!(arg, Expr::StringLiteral(_)) {
+                    continue;
+                }
                 format_expr(
                     arg,
                     hints.get(i).copied().flatten(),
@@ -1051,7 +1069,7 @@ fn format_expr(
             // What a hook's script takes says how its arguments print.
             let target_index = usize::from(registry.component_first_command(name));
             if canonical
-                && let Some(end) = hooks::arguments_end(registry, name, args)
+                && let Some(end) = hook_end
                 && let Some(Expr::Identifier(target)) = args.get(target_index).cloned()
             {
                 let start = target_index + 1;

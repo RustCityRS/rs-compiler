@@ -56,6 +56,53 @@ fn digit_leading_object_names_follow_the_lexer() {
 }
 
 #[test]
+fn empty_strings_use_the_registered_empty_constant() {
+    let format = Format::parse("3=PushConstantString\n21=Return\n").unwrap();
+    let path = Path::new("value.cs2");
+    let source = Source::parse("[proc,value]()(string)\nreturn(\"\");", path).unwrap();
+    let ids = HashMap::from([("[proc,value]".into(), 1)]);
+    let mut registry = SymbolRegistry::new();
+    clientscript::register(&source.file, &ids, &mut registry).unwrap();
+    let bytes = source.compile(&registry, &format).unwrap().remove(0).1;
+    let scripts = HashMap::from([(1, Script::decode(&bytes, &format).unwrap())]);
+    let signatures = decompile::signatures(&scripts);
+    for value in [None, Some(" "), Some("")] {
+        if let Some(value) = value {
+            registry.register_constant(
+                "string_empty".into(),
+                Type::String,
+                None,
+                Some(value.into()),
+            );
+        }
+        let text = decompile::decompile(
+            &scripts[&1],
+            1,
+            &TestNames,
+            &signatures,
+            &HashMap::new(),
+            &[],
+            &registry,
+        )
+        .unwrap();
+        let expected = if value == Some("") {
+            "^string_empty"
+        } else {
+            "\"\""
+        };
+        assert_eq!(
+            text,
+            format!("[proc,value]()(string)\nreturn({expected});\n")
+        );
+        let rebuilt = Source::parse(&text, path)
+            .unwrap()
+            .compile(&registry, &format)
+            .unwrap();
+        assert_eq!(rebuilt[0].1, bytes);
+    }
+}
+
+#[test]
 fn quoted_hooks_preserve_arguments_transmits_and_clearing() {
     for explicit in [false, true] {
         for transmits in [false, true] {
@@ -64,6 +111,12 @@ fn quoted_hooks_preserve_arguments_transmits_and_clearing() {
             )
             .unwrap();
             let mut registry = SymbolRegistry::new();
+            registry.register_constant(
+                "string_empty".into(),
+                Type::String,
+                None,
+                Some(String::new()),
+            );
             let mut params = vec![Type::ClientScript, Type::String];
             if explicit {
                 params.push(Type::Component);
@@ -91,7 +144,7 @@ fn quoted_hooks_preserve_arguments_transmits_and_clearing() {
             let triggers = if transmits { ", 5, 9, 2" } else { "" };
             let suffix = if transmits { "Y" } else { "" };
             let text = format!(
-                "[proc,value]\nset_hook(callback, 7, \"hello\"{triggers}, \"is{suffix}\"{component});\nset_hook(null, \"\"{component});"
+                "[proc,value]\nset_hook(callback, 7, \"hello\"{triggers}, \"is{suffix}\"{component});\nset_hook(callback, 8, \"\", \"is\"{component});\nset_hook(null, \"\"{component});"
             );
             let source = Source::parse(&text, Path::new("hook.cs2")).unwrap();
             clientscript::register(
@@ -130,7 +183,14 @@ fn quoted_hooks_preserve_arguments_transmits_and_clearing() {
                 text.contains("set_hook(\"callback(7, \\\"hello\\\")"),
                 "{text}"
             );
-            assert!(text.contains("set_hook(null"), "{text}");
+            assert!(
+                text.contains("set_hook(\"callback(8, ^string_empty)\""),
+                "{text}"
+            );
+            assert!(
+                text.contains(&format!("set_hook(null{component});")),
+                "{text}"
+            );
             if transmits {
                 assert!(text.contains("{5, 9}"), "{text}");
             }
