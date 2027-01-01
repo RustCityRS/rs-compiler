@@ -1035,6 +1035,95 @@ fn malformed_binary_reports_errors_without_panicking_or_unbounded_allocations() 
 }
 
 #[test]
+fn switch_keys_can_identify_a_parameter_through_a_typed_return_slot() {
+    let format = Format::parse(
+        "0=PushConstantInt\n6=Branch\n7=BranchNot\n8=BranchEquals\n21=Return\n33=PushIntLocal\n\
+         40=GosubWithParams\n51=Switch\n90=show\n91=pick\n",
+    )
+    .unwrap();
+    let commands = clientscript::commands(
+        &format,
+        "[command,show](int $count, obj $item)\n[command,pick](enum $table)(obj)",
+        Path::new("engine.cs2"),
+    )
+    .unwrap();
+    let mut registry = SymbolRegistry::new();
+    for cmd in &commands {
+        registry.register_command(
+            cmd.name.clone(),
+            cmd.opcode.into(),
+            cmd.params.clone(),
+            cmd.returns.clone(),
+        );
+        registry.set_command_behavior(&cmd.name, true, None, None);
+    }
+    for id in [61, 72] {
+        registry.register_entity_id(format!("enum_{id}"), Type::Enum, id);
+    }
+    for id in [17, 31, 49] {
+        registry.register_entity_id(format!("obj_{id}"), Type::Obj, id);
+    }
+    let source = Source::parse(
+        "[proc,value]\nshow(~clientscript_3(0, obj_17));\nshow(~clientscript_3(1, obj_31));\n\
+         show(~clientscript_4(17));\nshow(1, ~clientscript_5(enum_61));\n\
+         [proc,clientscript_3](int $mode, obj $item)(int, obj)\n\
+         if ($mode = 0) {\n switch_obj ($item) {\n case obj_17 : return(3, obj_17);\n case obj_31 : return(5, obj_31);\n }\n\
+         } else {\n switch_obj ($item) {\n case obj_17 : return(1, obj_49);\n case obj_31 : return(2, obj_17);\n }\n}\n\
+         [proc,clientscript_4](int $key)(int, obj)\n\
+         switch_int ($key) {\n case 17 : return(1, obj_17);\n case 31 : return(2, obj_49);\n }\n\
+         [proc,clientscript_5](enum $e)(obj)\n\
+         switch_enum ($e) {\n case enum_61 : return(~clientscript_6(enum_61));\n case enum_72 : return(~clientscript_6(enum_72));\n }\n\
+         [proc,clientscript_6](enum $e)(obj)\nreturn(pick($e));\n",
+        Path::new("lookup.cs2"),
+    )
+    .unwrap();
+    let mut compiler = registry.clone();
+    clientscript::register(
+        &source.file,
+        &HashMap::from([("value".into(), 1)]),
+        &mut compiler,
+    )
+    .unwrap();
+    let original = source.compile(&compiler, &format).unwrap();
+    let scripts = original
+        .iter()
+        .map(|(id, bytes)| (*id as u32, Script::decode(bytes, &format).unwrap()))
+        .collect();
+    let params = HashMap::new();
+    let signatures =
+        decompile::infer_signatures(&scripts, &[], &TestNames, &params, &commands, &mut registry)
+            .unwrap();
+    assert_eq!(signatures[&3].param_types, [Type::Int, Type::Obj]);
+    assert_eq!(signatures[&4].param_types, [Type::Int]);
+    assert_eq!(signatures[&5].param_types, [Type::Enum]);
+    let render = |id| {
+        decompile::decompile(
+            &scripts[&id],
+            id,
+            &TestNames,
+            &signatures,
+            &params,
+            &commands,
+            &registry,
+        )
+        .unwrap()
+    };
+    let caller = render(1);
+    assert!(caller.contains("~clientscript_3(0, obj_17)"), "{caller}");
+    let text = render(3);
+    assert_eq!(text.matches("switch_obj ($obj1)").count(), 2, "{text}");
+    assert_eq!(text.matches("case obj_31 :").count(), 2, "{text}");
+    let lookup = render(5);
+    assert!(lookup.contains("switch_enum ($enum0)"), "{lookup}");
+    assert!(caller.contains("~clientscript_5(enum_61)"), "{caller}");
+    for (id, text) in [(1, caller), (3, text), (5, lookup)] {
+        let restored = Source::parse(&text, Path::new("restore.cs2")).unwrap();
+        let bytes = restored.compile(&registry, &format).unwrap().remove(0).1;
+        assert_eq!(bytes, original.iter().find(|(i, _)| *i == id).unwrap().1);
+    }
+}
+
+#[test]
 fn empty_switches_and_an_empty_last_case_roundtrip() {
     let format =
         Format::parse("0=PushConstantInt\n1=PushIntLocal\n2=Switch\n3=Branch\n4=Return\n").unwrap();
@@ -1375,7 +1464,96 @@ fn colour_evidence_applies_across_scripts_and_respects_numeric_uses() {
 }
 
 #[test]
-fn declared_return_types_survive_matching_negative_and_zero_defaults() {
+fn uncalled_coordinate_returns_use_local_map_squares_without_source_signatures() {
+    let format = Format::parse(
+        "0=PushConstantInt\n6=Branch\n7=BranchNot\n8=BranchEquals\n21=Return\n33=PushIntLocal\n\
+         90=visit\n91=count\n",
+    )
+    .unwrap();
+    let commands = clientscript::commands(
+        &format,
+        "[command,visit](coord $tile)\n[command,count](int $value)",
+        Path::new("engine.cs2"),
+    )
+    .unwrap();
+    let mut registry = SymbolRegistry::new();
+    for cmd in &commands {
+        registry.register_command(
+            cmd.name.clone(),
+            cmd.opcode.into(),
+            cmd.params.clone(),
+            vec![],
+        );
+        registry.set_command_behavior(&cmd.name, true, None, None);
+    }
+    let source = Source::parse(
+        "[proc,value](int $n)(int, coord)\nvisit(0_39_44_10_11);\n\
+         if ($n = 1) { return(7, null); }\nreturn(9, 0_39_44_33_28);\n\
+         [proc,clientscript_3]()(coord)\nreturn(0_39_44_33_28);\n\
+         [proc,clientscript_4]()(coord)\nvisit(0_39_44_10_11);\nreturn(1_39_44_33_28);\n\
+         [proc,clientscript_5](int $n)(coord)\nvisit(0_39_44_10_11);\n\
+         if ($n = 1) { return(0_39_44_10_11); }\nreturn(0_40_44_10_11);\n\
+         [proc,clientscript_6]()(int)\nvisit(0_39_44_10_11);\nreturn(41437980);\n\
+         [proc,clientscript_7]()(coord)\nvisit(0_39_44_10_11);\nreturn(null);\n\
+         [proc,clientscript_8]()(coord)\nvisit(0_39_44_10_11);\nreturn(0_39_44_10_11);\n\
+         [proc,clientscript_9]()(coord)\nvisit(0_39_44_10_11);\ncount(41421595);\nreturn(0_39_44_32_27);\n\
+         [proc,clientscript_10]()(coord)\nvisit(0_39_44_10_11);\nreturn(0_39_44_32_28);\n",
+        Path::new("coords.cs2"),
+    )
+    .unwrap();
+    registry.register_entity_id("other".into(), Type::Obj, 41421596);
+    let mut compiler = registry.clone();
+    clientscript::register(
+        &source.file,
+        &HashMap::from([("value".into(), 1)]),
+        &mut compiler,
+    )
+    .unwrap();
+    let original = source.compile(&compiler, &format).unwrap();
+    let scripts = original
+        .iter()
+        .map(|(id, bytes)| (*id as u32, Script::decode(bytes, &format).unwrap()))
+        .collect();
+    let params = HashMap::new();
+    let signatures =
+        decompile::infer_signatures(&scripts, &[], &TestNames, &params, &commands, &mut registry)
+            .unwrap();
+    assert_eq!(signatures[&1].return_types, [Type::Int, Type::Coord]);
+    assert_eq!(signatures[&8].return_types, [Type::Coord]);
+    for id in [3, 4, 5, 6, 7, 9, 10] {
+        assert_eq!(signatures[&id].return_types, [Type::Int], "script {id}");
+    }
+    let text = decompile::decompile(
+        &scripts[&1],
+        1,
+        &TestNames,
+        &signatures,
+        &params,
+        &commands,
+        &registry,
+    )
+    .unwrap();
+    assert!(text.contains("return(7, null);"), "{text}");
+    assert!(text.ends_with("return(9, 0_39_44_33_28);\n"), "{text}");
+    let restored = Source::parse(&text, Path::new("restored.cs2")).unwrap();
+    let bytes = original.iter().find(|(id, _)| *id == 1).unwrap();
+    assert_eq!(bytes.1, restored.compile(&registry, &format).unwrap()[0].1);
+
+    // A stale declaration with the same default cannot override the evidence.
+    registry.register_script(
+        "value".into(),
+        "proc".into(),
+        vec![Type::Int],
+        vec![Type::Int, Type::Obj],
+    );
+    let inferred =
+        decompile::infer_signatures(&scripts, &[], &TestNames, &params, &commands, &mut registry)
+            .unwrap();
+    assert_eq!(inferred[&1].return_types, [Type::Int, Type::Coord]);
+}
+
+#[test]
+fn inference_ignores_preloaded_script_return_types() {
     let format = Format::parse("0=PushConstantInt\n21=Return\n").unwrap();
     let source = Source::parse(
         "[proc,value]()(coord, colour)\nreturn(0_39_44_33_28, 0x131414);",
@@ -1396,7 +1574,7 @@ fn declared_return_types_survive_matching_negative_and_zero_defaults() {
         &mut registry,
     )
     .unwrap();
-    assert_eq!(signatures[&1].return_types, [Type::Coord, Type::Colour]);
+    assert_eq!(signatures[&1].return_types, [Type::Int, Type::Int]);
     let text = decompile::decompile(
         &scripts[&1],
         1,
@@ -1407,12 +1585,7 @@ fn declared_return_types_survive_matching_negative_and_zero_defaults() {
         &registry,
     )
     .unwrap();
-    assert_eq!(
-        text,
-        "[proc,value]()(coord, colour)\nreturn(0_39_44_33_28, 0x131414);\n"
-    );
-    let restored = Source::parse(&text, Path::new("value.cs2")).unwrap();
-    assert_eq!(bytes, restored.compile(&registry, &format).unwrap()[0].1);
+    assert!(text.ends_with("return(-1, 0);\n"), "{text}");
 }
 
 #[test]

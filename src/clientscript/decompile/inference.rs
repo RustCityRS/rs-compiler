@@ -1,4 +1,5 @@
 use super::Names;
+use super::references::ReferenceGroups;
 use super::source::script_name;
 use crate::arguments::{
     command_hints, command_parameters, command_returns, expression_types, proc_hints, stack_hints,
@@ -11,7 +12,7 @@ use crate::parser::{
 use crate::symbol::{SymbolKind, SymbolRegistry, SymbolTable};
 use crate::token::Kind;
 use crate::types::{BaseVarType, Type};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::path::PathBuf;
 
@@ -102,10 +103,19 @@ fn wire_proc_hints(
     stack_hints(registry, parameters, args, locals)
 }
 
+// Selector node -> case key -> matching literal nodes in that case.
+type SwitchUses = HashMap<usize, HashMap<i32, Vec<usize>>>;
+
+struct ScriptUses {
+    literals: std::ops::Range<usize>,
+    switches: SwitchUses,
+}
+
 struct Inference<'a> {
     registry: &'a SymbolRegistry,
     nodes: Vec<Node>,
     literals: Vec<(usize, i32)>,
+    switch_cases: SwitchUses,
     scopes: HashMap<String, Scope>,
     vars: HashMap<String, usize>,
     orders: HashMap<String, Vec<BaseVarType>>,
@@ -223,6 +233,180 @@ impl Inference<'_> {
             BaseVarType::Integer => Type::Int,
             BaseVarType::String => Type::String,
             BaseVarType::Long => Type::Long,
+        }
+    }
+
+    // A -1 default rules out int, but many IDs share that default. Only infer
+    // a packed coordinate when every non-null value shares a plane and map
+    // square with an independently typed coordinate in the same script.
+    fn infer_coords(&mut self, scripts: &[ScriptUses]) {
+        // Each axis has 14 bits, with the low six locating a tile in its square.
+        let square = |value: i32| value & !((0x3f << 14) | 0x3f);
+        let mut candidates = HashMap::new();
+        let mut squares = HashSet::new();
+        let mut conflicts = HashSet::new();
+        for script in scripts {
+            let range = &script.literals;
+            squares.clear();
+            for i in range.clone() {
+                let (id, value) = self.literals[i];
+                if (0..=0x3fff_ffff).contains(&value) && self.ty(id) == Type::Coord {
+                    squares.insert(square(value));
+                }
+            }
+            for i in range.clone() {
+                let (id, value) = self.literals[i];
+                if value == -1 {
+                    continue;
+                }
+                let root = self.root(id);
+                let node = &self.nodes[root];
+                if node.non_int && !node.numeric && !node.conflict && node.ty.is_none() {
+                    let matches = value > 1 && squares.contains(&square(value));
+                    candidates
+                        .entry(root)
+                        .or_insert_with(Vec::new)
+                        .push((value, matches));
+                } else if node.numeric
+                    || node.conflict
+                    || node.ty.is_some_and(|ty| ty != Type::Coord)
+                {
+                    conflicts.insert(value);
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        conflicts.extend(self.registry.components.values().copied());
+        for entity in self.registry.entity_ids.values() {
+            conflicts.extend(entity.variants.iter().map(|&(_, id)| id));
+        }
+        for (root, values) in candidates {
+            if values
+                .iter()
+                .all(|(value, matches)| *matches && !conflicts.contains(value))
+            {
+                self.nodes[root].ty = Some(Type::Coord);
+            }
+        }
+    }
+
+    // The -1 default leaves several possible ID types. Use only independent
+    // typed uses common to every non-null return, or a matching cache group.
+    fn infer_references(&mut self, evidence: &ReferenceGroups) {
+        let mut known: HashMap<i32, HashSet<Type>> = HashMap::new();
+        let mut returned = HashSet::new();
+        let mut unresolved: HashMap<usize, Vec<i32>> = HashMap::new();
+        for i in 0..self.literals.len() {
+            let (id, value) = self.literals[i];
+            if value == -1 {
+                continue;
+            }
+            let root = self.root(id);
+            let node = &self.nodes[root];
+            if node.conflict || node.numeric {
+                continue;
+            }
+            if node.ty.is_none() && node.non_int && !node.zero_or_one {
+                unresolved.entry(root).or_default().push(value);
+            } else if let Some(ty) = node.ty
+                && ty.default_return_value() == -1
+                && !crate::typechecker::is_value_type(ty)
+            {
+                let ty = if ty == Type::NamedObj { Type::Obj } else { ty };
+                known.entry(value).or_default().insert(ty);
+                if node.non_int {
+                    returned.insert(ty);
+                }
+            }
+        }
+        for (root, mut values) in unresolved {
+            values.sort_unstable();
+            values.dedup();
+            if values[0] < 0 {
+                continue;
+            }
+            let mut types = known.get(&values[0]).cloned().unwrap_or_default();
+            types.retain(|ty| {
+                values
+                    .iter()
+                    .all(|id| known.get(id).is_some_and(|set| set.contains(ty)))
+            });
+            // IDs can occur in several command argument domains. For a tie,
+            // require independent examples of literal returns of that type.
+            if types.len() > 1 {
+                types.retain(|ty| returned.contains(ty));
+            }
+            evidence.match_ids(&values, &mut types);
+            if types.len() == 1 {
+                self.nodes[root].ty = types.into_iter().next();
+            }
+        }
+    }
+
+    fn infer_switches(&mut self, scripts: &[ScriptUses]) {
+        let mut keys: HashMap<usize, HashSet<i32>> = HashMap::new();
+        let mut candidates: HashMap<usize, HashSet<Type>> = HashMap::new();
+        for script in scripts {
+            if script.switches.is_empty() {
+                continue;
+            }
+            // Compare the complete set of keys with the values fed to each
+            // typed slot in this script, e.g. a proc parameter or return.
+            let mut slots: HashMap<usize, HashSet<i32>> = HashMap::new();
+            for i in script.literals.clone() {
+                let (id, value) = self.literals[i];
+                let ty = self.ty(id);
+                if value >= 0
+                    && ty.allow_switch()
+                    && !ty.is_int_kind()
+                    && !crate::typechecker::is_value_type(ty)
+                {
+                    slots.entry(self.root(id)).or_default().insert(value);
+                }
+            }
+            for (&selector, cases) in &script.switches {
+                let selector = self.root(selector);
+                let node = &self.nodes[selector];
+                if node.ty.is_some() || node.conflict || node.numeric {
+                    continue;
+                }
+                keys.entry(selector).or_default().extend(cases.keys());
+                if cases.len() < 2 || cases.keys().all(|&key| matches!(key, 0 | 1)) {
+                    continue;
+                }
+                for (&slot, values) in &slots {
+                    if !cases.keys().all(|key| values.contains(key)) {
+                        continue;
+                    }
+                    // A remapping can also return other IDs. In that case
+                    // require an actual use of each key in its own branch.
+                    if values.len() == cases.len()
+                        || cases
+                            .values()
+                            .all(|uses| uses.iter().any(|&id| self.root(id) == slot))
+                    {
+                        candidates
+                            .entry(selector)
+                            .or_default()
+                            .insert(self.ty(slot));
+                    }
+                }
+            }
+        }
+        // An unrelated value from a caller or assignment invalidates the hint.
+        for i in 0..self.literals.len() {
+            let (id, value) = self.literals[i];
+            let root = self.root(id);
+            if value != -1 && keys.get(&root).is_some_and(|keys| !keys.contains(&value)) {
+                candidates.remove(&root);
+            }
+        }
+        for (selector, types) in candidates {
+            if types.len() == 1 {
+                self.nodes[selector].ty = types.into_iter().next();
+            }
         }
     }
 
@@ -344,7 +528,11 @@ impl Inference<'_> {
             Expr::StringLiteral(_) => vec![self.node(hint.unwrap_or(Type::String))],
             Expr::LongLiteral(_) => vec![self.node(Type::Long)],
             Expr::BoolLiteral(_) => vec![self.node(Type::Boolean)],
-            Expr::CoordLiteral(_) => vec![self.node(Type::Coord)],
+            Expr::CoordLiteral(value) => {
+                let id = self.node(Type::Coord);
+                self.literals.push((id, *value));
+                vec![id]
+            }
             Expr::GameVar(name, _) => {
                 if let Some(&id) = self.vars.get(name) {
                     vec![id]
@@ -574,6 +762,11 @@ impl Inference<'_> {
             _ => vec![self.node(hint.unwrap_or(Type::Int))],
         };
         if let (Some(ty), [value]) = (hint, values.as_slice()) {
+            if let Expr::Identifier(name) | Expr::StringLiteral(name) = expr
+                && let Some(id) = self.registry.lookup_entity_id_typed(name, ty)
+            {
+                self.literals.push((*value, id));
+            }
             let target = self.parameter(ty);
             self.join(*value, target);
         }
@@ -638,9 +831,26 @@ impl Inference<'_> {
                     default,
                     ..
                 } => {
-                    self.expr(expr, scope, None);
+                    let selector = self.expr(expr, scope, None);
                     for case in cases {
+                        let start = self.literals.len();
                         self.body(&case.body, scope);
+                        if let ([selector], Expr::LocalVar(..) | Expr::GameVar(..)) =
+                            (selector.as_slice(), expr)
+                        {
+                            let uses = self.switch_cases.entry(*selector).or_default();
+                            for key in &case.values {
+                                if let Expr::IntLiteral(key) = key
+                                    && *key != -1
+                                {
+                                    uses.entry(*key).or_default().extend(
+                                        self.literals[start..].iter().filter_map(|&(id, value)| {
+                                            (value == *key).then_some(id)
+                                        }),
+                                    );
+                                }
+                            }
+                        }
                     }
                     if let Some(body) = default {
                         self.body(body, scope);
@@ -680,11 +890,13 @@ pub fn infer(
     files: &[(u32, ScriptFile)],
     component_hooks: &[Vec<HookArg>],
     registry: &SymbolRegistry,
+    references: &ReferenceGroups,
 ) -> (HashMap<u32, Inferred>, Vec<(String, Type)>) {
     let mut inference = Inference {
         registry,
         nodes: Vec::new(),
         literals: Vec::new(),
+        switch_cases: HashMap::new(),
         scopes: HashMap::new(),
         vars: HashMap::new(),
         orders: HashMap::new(),
@@ -733,6 +945,7 @@ pub fn infer(
             .scopes
             .insert(format!("{}:{}", script.trigger, script.name), scope);
     }
+    let mut scripts = Vec::with_capacity(files.len());
     for (_, file) in files {
         let script = &file.scripts[0];
         let key = format!("{}:{}", script.trigger, script.name);
@@ -741,7 +954,12 @@ pub fn infer(
             [body @ .., Statement::Return { .. }] => body,
             body => body,
         };
+        let start = inference.literals.len();
         inference.body(body, &scope);
+        scripts.push(ScriptUses {
+            literals: start..inference.literals.len(),
+            switches: mem::take(&mut inference.switch_cases),
+        });
     }
     let keys: HashMap<i32, String> = files
         .iter()
@@ -772,7 +990,11 @@ pub fn infer(
             inference.bind(&values, &callee.params);
         }
     }
+    inference.infer_coords(&scripts);
+    inference.infer_references(references);
+    inference.infer_switches(&scripts);
     inference.infer_colours();
+
     let vars: Vec<_> = inference
         .vars
         .iter()

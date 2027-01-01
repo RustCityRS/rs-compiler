@@ -504,6 +504,40 @@ fn star_suffix_only_allowed_for_commands() {
 // that we never reach the typechecker.)
 
 #[test]
+fn named_switch_requires_a_matching_selector_type() {
+    for ty in [Type::Int, Type::Npc, Type::Obj, Type::NamedObj] {
+        let mut registry = empty_registry();
+        registry.register_game_var("selection".into(), ty, 1, "varp".into());
+        let result = check_with_registry(
+            "[proc,choose] switch_obj (%selection) { case default : return; }",
+            registry,
+        );
+        if matches!(ty, Type::Obj | Type::NamedObj) {
+            assert_eq!(result.error_count(), 0, "{}", result.dump());
+        } else {
+            assert_eq!(result.error_count(), 1, "{}", result.dump());
+            assert!(
+                result.has_error_containing(&format!(
+                    "'{}' was given but 'obj' was expected",
+                    ty.name()
+                )),
+                "{}",
+                result.dump()
+            );
+        }
+    }
+    let result = check("[proc,choose](int $key) switch_obj ($key) { case default : return; }");
+    assert!(
+        result.has_error_containing("Type mismatch"),
+        "{}",
+        result.dump()
+    );
+    let result = check("[proc,choose] switch_obj (%missing) { case default : return; }");
+    assert_eq!(result.error_count(), 1, "{}", result.dump());
+    assert!(!result.has_error_containing("Type mismatch"));
+}
+
+#[test]
 fn case_outside_switch_errors() {
     // A `case` statement outside a `switch_*` block is an orphan.
     // Parser may or may not surface this; the typechecker definitely should.

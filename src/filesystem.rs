@@ -1557,6 +1557,7 @@ fn build_symbol_registry(
     );
 
     symloader::load_game_var_types(&mut registry, &config_files);
+    symloader::load_param_types(&mut registry, &config_files)?;
 
     if let Some(pd) = resolved_pack_dir
         && let Err(error) = clientscript::load_clan_settings(&mut registry, &config_files, pd)

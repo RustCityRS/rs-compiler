@@ -3,13 +3,13 @@
 //! Pack files use 2004scape's `id=name` format (matching CompilerTypeInfo.load).
 //! Constants are loaded from `.constant` files in the scripts directory.
 
-use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 use crate::clientscript::{self, hooks};
 use crate::opcodes;
 use crate::parallel::parallel_map;
-use crate::symbol::{SymbolKind, SymbolRegistry, identifier_form, normalize_comp_name};
+use crate::symbol::{ReturnType, SymbolKind, SymbolRegistry, identifier_form, normalize_comp_name};
 use crate::types::Type;
 
 /// Parse the parameter types declared in an `engine.rs2` file and populate
@@ -95,16 +95,20 @@ pub fn load_engine_command_params(registry: &mut SymbolRegistry, engine_rs2: &Pa
                     return_types.push(t);
                 }
             }
-            if !return_types.is_empty() {
-                // Update the command's return types in the registry
-                if let Some(sym) = registry.commands.get_mut(&name)
-                    && let SymbolKind::Command {
-                        return_types: ref mut rt,
-                        ..
-                    } = sym.kind
-                {
-                    *rt = return_types;
+            if !return_types.is_empty()
+                && let Some(sym) = registry.commands.get_mut(&name)
+                && let SymbolKind::Command {
+                    param_types,
+                    return_types: declared,
+                    ..
+                } = &mut sym.kind
+            {
+                if return_types == [Type::Any] && param_types.last() == Some(&Type::Param) {
+                    registry
+                        .dynamic_returns
+                        .insert(name, ReturnType::ParamArgument(param_types.len() - 1));
                 }
+                *declared = return_types;
             }
         }
     }
@@ -385,6 +389,48 @@ fn load_game_vars(registry: &mut SymbolRegistry, path: &Path, category: &str) {
         registry.register_game_var(format!(".{}", name), Type::Int, idx, category.to_string());
         registry.register_game_var(name, Type::Int, idx, category.to_string());
     }
+}
+
+pub(crate) fn load_param_types(
+    registry: &mut SymbolRegistry,
+    configs: &[PathBuf],
+) -> io::Result<()> {
+    for file in configs
+        .iter()
+        .filter(|path| path.extension().is_some_and(|ext| ext == "param"))
+    {
+        let text = fs::read_to_string(file)?;
+        let mut id = None;
+        for line in strip_comments(&text) {
+            if let Some(name) = line
+                .strip_prefix('[')
+                .and_then(|line| line.strip_suffix(']'))
+            {
+                id = registry.lookup_reference(name, Type::Param);
+                if let Some(id) = id {
+                    registry.register_param_type(id, Type::Int);
+                }
+            } else if let Some(ty) = line.strip_prefix("type=")
+                && let Some(id) = id
+            {
+                let ty = ty.trim();
+                let ty = if let Some(byte) = ty.strip_prefix("byte:0x") {
+                    let byte = u8::from_str_radix(byte, 16)
+                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                    Type::from_char(byte as char).unwrap_or(Type::Int)
+                } else {
+                    Type::from_name(ty).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("Unknown parameter type {ty}"),
+                        )
+                    })?
+                };
+                registry.register_param_type(id, ty);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Scan `.dbtable` files under `scripts_dir` and register each column as a

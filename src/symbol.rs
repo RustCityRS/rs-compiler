@@ -533,6 +533,7 @@ pub struct SymbolRegistry {
     pub(crate) test_scripts: HashSet<String>,
     /// Next available script ID.
     pub(crate) client_script_params: HashMap<String, Vec<Type>>,
+    pub(crate) client_reference_files: Vec<std::path::PathBuf>,
     pub(crate) next_script_id: i32,
 }
 
@@ -760,6 +761,7 @@ impl SymbolRegistry {
             interface_ids: HashMap::new(),
             test_scripts: HashSet::new(),
             client_script_params: HashMap::new(),
+            client_reference_files: Vec::new(),
             next_script_id: 0,
         }
     }

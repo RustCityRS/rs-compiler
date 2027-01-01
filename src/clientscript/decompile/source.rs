@@ -1,12 +1,13 @@
 use super::Names;
 use super::inference;
+use super::references::ReferenceGroups;
 use super::structure;
 use crate::bytecode::Opcode;
 use crate::clientscript::decode::Script;
 use crate::clientscript::decode::is_branch;
 use crate::clientscript::hooks::{self, HookArg};
 use crate::clientscript::{self, Command, CommandKind};
-use crate::parser::{Expr, Statement};
+use crate::parser::Expr;
 use crate::symbol::{SymbolKind, SymbolRegistry};
 use crate::types::{BaseVarType, Type};
 use anyhow::{Context, Result, bail, ensure};
@@ -68,10 +69,16 @@ pub fn infer_signatures(
     registry: &mut SymbolRegistry,
 ) -> Result<HashMap<u32, Signature>> {
     let mut signatures = signatures(scripts);
-    let ids = scripts
+    let ids: HashMap<_, _> = scripts
         .keys()
         .map(|&id| (script_key(names, id), id as i32))
         .collect();
+    // A caller may have populated the registry with the previous decompilation.
+    // Keep the pack IDs, but derive every signature from this set of scripts.
+    for key in ids.keys() {
+        let (trigger, name) = key[1..key.len() - 1].split_once(',').unwrap();
+        registry.remove_script(trigger, name);
+    }
     let mut files = Vec::new();
     let mut sorted: Vec<_> = scripts.keys().copied().collect();
     sorted.sort_unstable();
@@ -87,34 +94,13 @@ pub fn infer_signatures(
             false,
         )
         .with_context(|| format!("Inferring clientscript {id}"))?;
-        let mut file = clientscript::parse(&text, Path::new("inference.cs2"))
+        let file = clientscript::parse(&text, Path::new("inference.cs2"))
             .with_context(|| format!("Parsing inferred clientscript {id}"))?;
-        let script = &mut file.scripts[0];
-        // A matching default can still be ambiguous, e.g. int and colour both push 0.
-        if let Some(Statement::Return { values, .. }) = script.body.last()
-            && let Some(SymbolKind::Script { return_types, .. }) = registry
-                .lookup_script_by_trigger(&script.trigger, &script.name)
-                .map(|symbol| &symbol.kind)
-            && return_types.len() == script.return_types.len()
-        {
-            for ((ty, value), &declared) in
-                script.return_types.iter_mut().zip(values).zip(return_types)
-            {
-                if *ty == Type::Int
-                    && matches!(value, Expr::IntLiteral(v) if *v == declared.default_return_value())
-                    && declared.base_type() == BaseVarType::Integer
-                    && (declared.to_char() != 'i'
-                        || declared.is_colour()
-                        || declared == Type::ColourIndex)
-                {
-                    *ty = declared;
-                }
-            }
-        }
         clientscript::register(&file, &ids, registry)?;
         files.push((id, file));
     }
-    let (mut inferred, vars) = inference::infer(&files, component_hooks, registry);
+    let references = ReferenceGroups::load(registry)?;
+    let (mut inferred, vars) = inference::infer(&files, component_hooks, registry, &references);
     for (name, ty) in vars {
         if let Some(SymbolKind::GameVar { var_type, .. }) = registry
             .game_vars

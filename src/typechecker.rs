@@ -607,17 +607,15 @@ impl<'a> TypeChecker<'a> {
                 }
 
                 let expr_type = self.infer_expr_type(expr, locals, *line, Some(switch_ty));
-                let valid_expr = switch_ty != Type::Error
-                    && switch_ty.allow_switch()
-                    && expr_type.is_some_and(|actual| {
-                        actual != Type::Error && self.types_compatible(actual, switch_ty)
-                    });
-                if let Some(et) = expr_type
-                    && switch_ty != Type::Error
-                    && !self.types_compatible(et, switch_ty)
-                {
-                    self.emit_type_mismatch(*line, et, switch_ty);
-                }
+                let valid_expr = match expr_type {
+                    None | Some(Type::Error) => false,
+                    _ if switch_ty == Type::Error || !switch_ty.allow_switch() => false,
+                    Some(actual) if self.switch_selector_compatible(actual, switch_ty) => true,
+                    Some(actual) => {
+                        self.emit_type_mismatch(*line, actual, switch_ty);
+                        false
+                    }
+                };
 
                 // SWITCH_DUPLICATE_DEFAULT: the parser only stores one default block,
                 // so duplicate default detection happens at parse time.
@@ -887,6 +885,22 @@ impl<'a> TypeChecker<'a> {
             };
             self.warning(line, format!("Non-exhaustive switch on {}: missing {listed}{more}; add the cases or a default branch.", ty.name()));
         }
+    }
+
+    fn switch_selector_compatible(&self, actual: Type, expected: Type) -> bool {
+        // switch_int can inspect the underlying value. A named switch selects
+        // a specific domain, so ordinary integer widening would mask mistakes.
+        if expected == Type::Int {
+            return self.types_compatible(actual, expected);
+        }
+        actual == expected
+            || matches!(
+                (actual, expected),
+                (Type::Obj, Type::NamedObj)
+                    | (Type::NamedObj, Type::Obj)
+                    | (Type::Boolean, Type::IntBool)
+                    | (Type::IntBool, Type::Boolean)
+            )
     }
 
     /// Mirrors TS `visitSwitchCase`: type-checks a single switch case entry.
@@ -1452,6 +1466,11 @@ impl<'a> TypeChecker<'a> {
                                 *call_line,
                                 CallKind::Command,
                             );
+                        }
+                        if lookup_name == "db_getfield"
+                            && let Some(types) = self.column_types(args.get(1))
+                        {
+                            return types.first().copied();
                         }
                         return command_returns(self.registry, lookup_name, args)
                             .first()

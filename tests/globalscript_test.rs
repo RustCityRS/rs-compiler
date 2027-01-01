@@ -424,6 +424,36 @@ fn stat_and_type_names_do_not_resolve_as_private_configs() {
 }
 
 #[test]
+fn typed_switches_read_parameter_and_column_declarations() {
+    let project = Project::new();
+    project.write("pack/command.pack", "3011=loc_param\n7502=db_getfield\n");
+    project.write("pack/param.pack", "1=origin\n");
+    project.write("pack/dbtable.pack", "1=items\n");
+    project.write(
+        "scripts/engine.rs2",
+        "[command,loc_param](param $key)(any)\n\
+         [command,db_getfield](dbrow $row, dbcolumn $column, int $list)(any)\n",
+    );
+    project.write("scripts/items.param", "[origin]\ntype=coord\n");
+    project.write(
+        "scripts/items.dbtable",
+        "[items]\ncolumn=product,namedobj\n",
+    );
+    project.write(
+        "scripts/runescript/main.rs2",
+        "[proc,rune_entry](dbrow $row)\n\
+         switch_coord (loc_param(origin)) { case default : return; }\n\
+         switch_obj (db_getfield($row, items:product, 0)) { case default : return; }\n",
+    );
+    assert!(project.rune(false));
+    project.write("scripts/items.param", "[origin]\ntype=int\n");
+    assert!(!project.rune(false));
+    project.write("scripts/items.param", "[origin]\ntype=coord\n");
+    project.write("scripts/items.dbtable", "[items]\ncolumn=product,npc\n");
+    assert!(!project.rune(false));
+}
+
+#[test]
 fn feature_folders_and_legacy_folder_names_do_not_select_the_target() {
     let project = Project::new();
     let scripts = project.0.join("scripts");

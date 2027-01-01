@@ -4,7 +4,7 @@ use crate::parser::{Expr, Parser, ScriptFile, Statement, StringPart};
 use crate::pointer::{PointerHolder, PointerType};
 use crate::pointer_checker::PointerChecker;
 use crate::symbol::{ReturnType, SymbolKind, SymbolRegistry, identifier_form};
-use crate::symloader::{load_constant_files, load_game_var_types, load_packs};
+use crate::symloader::{load_constant_files, load_game_var_types, load_packs, load_param_types};
 use crate::typechecker::TypeChecker;
 use crate::types::BaseVarType;
 use crate::types::Type;
@@ -414,38 +414,16 @@ pub fn registry(source_dir: &Path, pack: &Path) -> Result<SymbolRegistry> {
         }
     }
     let configs = crate::sources::target_config_files(source_dir, crate::sources::Scope::Client)?;
-    {
-        for file in configs
-            .iter()
-            .filter(|path| path.extension().is_some_and(|ext| ext == "param"))
-        {
-            let text = fs::read_to_string(file)?;
-            let mut id = None;
-            for line in text.lines().map(str::trim) {
-                if let Some(name) = line
-                    .strip_prefix('[')
-                    .and_then(|line| line.strip_suffix(']'))
-                {
-                    id = registry.lookup_reference(name, Type::Param);
-                    if let Some(id) = id {
-                        registry.register_param_type(id, Type::Int);
-                    }
-                } else if let Some(ty) = line.strip_prefix("type=")
-                    && let Some(id) = id
-                {
-                    let ty = ty.trim();
-                    let ty = if let Some(byte) = ty.strip_prefix("byte:0x") {
-                        let byte = u8::from_str_radix(byte, 16).map_err(invalid)?;
-                        Type::from_char(byte as char).unwrap_or(Type::Int)
-                    } else {
-                        Type::from_name(ty)
-                            .ok_or_else(|| invalid(format!("Unknown parameter type {ty}")))?
-                    };
-                    registry.register_param_type(id, ty);
-                }
-            }
-        }
+    registry.client_reference_files = configs
+        .iter()
+        .filter(|file| file.extension().is_some_and(|ext| ext == "enum"))
+        .cloned()
+        .collect();
+    let sprites = pack.join("sprites.hashes");
+    if sprites.is_file() {
+        registry.client_reference_files.push(sprites);
     }
+    load_param_types(&mut registry, &configs)?;
     load_constant_files(&mut registry, &configs);
     load_game_var_types(&mut registry, &configs);
     load_varc_types(&mut registry, &configs)?;
