@@ -392,6 +392,41 @@ fn named_transmit_triggers_compile_as_ids_and_decompile_as_names() {
 }
 
 #[test]
+fn punctuation_distinguishes_script_names_and_hooks() {
+    struct NamesWithPunctuation;
+    impl Names for NamesWithPunctuation {
+        fn name(&self, _: &str, id: u32) -> String {
+            [
+                "[proc,.offset]",
+                "[clientscript,page+]",
+                "[clientscript,page-]",
+                "[clientscript,page++]",
+                "[clientscript,page--]",
+            ][id as usize]
+                .into()
+        }
+    }
+    let names = NamesWithPunctuation;
+    let mut registry = SymbolRegistry::new();
+    assert_eq!(decompile::script_name(&names, 0), ".offset");
+    for id in 0..5 {
+        let key = names.name("clientscript", id);
+        assert_eq!(decompile::script_key(&names, id), key);
+        let file = clientscript::parse(&key, Path::new("punctuation.cs2")).unwrap();
+        clientscript::register(&file, &HashMap::from([(key, id as i32)]), &mut registry).unwrap();
+    }
+    for id in 1..5 {
+        let values = [HookArg::Int(id)];
+        let text =
+            decompile::component_hook_text(&values, None, &HashMap::new(), &names, &registry)
+                .unwrap();
+        let (hook, _) =
+            clientscript::component_hook(&format!("{text}()"), None, &registry).unwrap();
+        assert_eq!(hook, values);
+    }
+}
+
+#[test]
 fn a_component_hook_reads_back_from_how_it_is_written() {
     let mut registry = SymbolRegistry::new();
     registry.set_script_id("clientscript", "callback", 2);

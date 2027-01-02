@@ -688,13 +688,8 @@ impl Parser {
                     let part = self.next();
                     name.push_str(&part.value);
                 }
-                Kind::BinaryOperator if self.at().value == "*" => {
-                    self.next();
-                    name.push('*');
-                }
-                Kind::BinaryOperator if self.at().value == "+" => {
-                    self.next();
-                    name.push('+');
+                Kind::BinaryOperator if matches!(self.at().value.as_str(), "*" | "+" | "-") => {
+                    name.push_str(&self.next().value);
                 }
                 _ => break,
             }
@@ -1342,16 +1337,24 @@ impl Parser {
     // ── Expression parsing (precedence climbing) ──
 
     pub(crate) fn parse_hook(&mut self) -> Result<Vec<Expr>, SyntaxError> {
-        let target = self.next();
-        let name = match target.kind {
-            Kind::Identifier | Kind::Command | Kind::Trigger => Expr::Identifier(target.value),
-            Kind::Number => Expr::IntLiteral(target.value.parse().map_err(|_| {
-                SyntaxError::from_token(self.file_path.clone(), &target, "Invalid hook ID".into())
-            })?),
+        let name = match self.peek_kind() {
+            Kind::Identifier | Kind::Command | Kind::Trigger | Kind::Dot => {
+                Expr::Identifier(self.parse_script_name()?)
+            }
+            Kind::Number => {
+                let target = self.next();
+                Expr::IntLiteral(target.value.parse().map_err(|_| {
+                    SyntaxError::from_token(
+                        self.file_path.clone(),
+                        &target,
+                        "Invalid hook ID".into(),
+                    )
+                })?)
+            }
             _ => {
                 return Err(SyntaxError::from_token(
                     self.file_path.clone(),
-                    &target,
+                    self.at(),
                     "Expected hook script name".into(),
                 ));
             }

@@ -59,6 +59,10 @@ pub(crate) const TRIGGERS: &[Trigger] = &[
         Type::MapElement,
         &[Type::Int, Type::Int],
     ),
+    event("if_process_active_npc", Type::Interface, &[]),
+    event("if_process_active_player", Type::Interface, &[]),
+    event("if_process_active_loc", Type::Interface, &[]),
+    event("if_process_active_obj", Type::Interface, &[]),
     event("loadnpc", Type::Npc, &[]),
     event("loadloc", Type::Loc, &[]),
 ];

@@ -30,6 +30,10 @@ const TRIGGERS: &[(&str, Type, &str, u16)] = &[
         "(int $x, int $y)",
         2,
     ),
+    ("if_process_active_npc", Type::Interface, "", 0),
+    ("if_process_active_player", Type::Interface, "", 0),
+    ("if_process_active_loc", Type::Interface, "", 0),
+    ("if_process_active_obj", Type::Interface, "", 0),
     ("loadnpc", Type::Npc, "", 0),
     ("loadloc", Type::Loc, "", 0),
 ];

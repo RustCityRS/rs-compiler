@@ -214,21 +214,11 @@ pub fn component_hook_text(
 }
 
 pub fn script_name(names: &dyn Names, id: u32) -> String {
-    let name = names.name("clientscript", id);
-    let name = name
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .and_then(|s| s.split_once(','))
-        .map_or(name.as_str(), |(_, name)| name);
-    name.chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '_' {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect()
+    let key = script_key(names, id);
+    match clientscript::script_parts(&key) {
+        Some((_, name)) => name.to_owned(),
+        None => key,
+    }
 }
 
 pub fn script_key(names: &dyn Names, id: u32) -> String {

@@ -116,6 +116,7 @@ pub(crate) fn script_parts(name: &str) -> Option<(&str, &str)> {
 
 pub fn script_key(name: &str) -> String {
     match script_parts(name) {
+        Some(("proc" | "clientscript", _)) => name.to_owned(),
         Some((trigger, script)) => format!("[{trigger},{}]", identifier_form(script)),
         None => identifier_form(name),
     }
@@ -141,9 +142,9 @@ pub fn script_ids(pack: &Path) -> Result<HashMap<String, i32>> {
     let mut used = HashSet::new();
     for line in fs::read_to_string(pack.join("clientscript.pack"))?.lines() {
         if let Some((id, name)) = line.split_once('=') {
-            let (trigger, script) = script_parts(name)
+            let (_, script) = script_parts(name)
                 .ok_or_else(|| invalid(format!("Missing clientscript trigger for {name}")))?;
-            let key = format!("[{trigger},{}]", identifier_form(script));
+            let key = script_key(name);
             let id = id.parse::<i32>().map_err(invalid)?;
             if placeholder_id(script).is_some_and(|expected| expected != id) {
                 return Err(invalid(format!(
