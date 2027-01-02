@@ -23,6 +23,7 @@ struct Node {
     conflict: bool,
     /// Numeric use rules out weak type hints, including colours guessed from literals.
     numeric: bool,
+    unused_local: bool,
     non_int: bool,
     zero_or_one: bool,
     not_boolean: bool,
@@ -108,6 +109,7 @@ type SwitchUses = HashMap<usize, HashMap<i32, Vec<usize>>>;
 struct ScriptUses {
     literals: std::ops::Range<usize>,
     switches: SwitchUses,
+    named_components: Vec<i32>,
 }
 
 struct Inference<'a> {
@@ -115,6 +117,7 @@ struct Inference<'a> {
     nodes: Vec<Node>,
     literals: Vec<(usize, i32)>,
     switch_cases: SwitchUses,
+    named_components: Vec<i32>,
     scopes: HashMap<String, Scope>,
     vars: HashMap<String, usize>,
     orders: HashMap<String, Vec<BaseVarType>>,
@@ -129,6 +132,7 @@ impl Inference<'_> {
             ty: (!matches!(ty, Type::Int | Type::Long)).then_some(ty),
             conflict: false,
             numeric: false,
+            unused_local: false,
             non_int: false,
             zero_or_one: false,
             not_boolean: false,
@@ -293,7 +297,7 @@ impl Inference<'_> {
 
     // The -1 default leaves several possible ID types. Use only independent
     // typed uses common to every non-null return, or a matching cache group.
-    fn infer_references(&mut self, evidence: &ReferenceGroups) {
+    fn infer_references(&mut self, evidence: &ReferenceGroups) -> HashMap<i32, HashSet<Type>> {
         let mut known: HashMap<i32, HashSet<Type>> = HashMap::new();
         let mut returned = HashSet::new();
         let mut unresolved: HashMap<usize, Vec<i32>> = HashMap::new();
@@ -340,6 +344,70 @@ impl Inference<'_> {
             evidence.match_ids(&values, &mut types);
             if types.len() == 1 {
                 self.nodes[root].ty = types.into_iter().next();
+            }
+        }
+        known
+    }
+
+    // An unused initializer has no data flow to constrain it. Require a related
+    // reference in this script and independent evidence for the ID itself.
+    fn infer_unused_locals(
+        &mut self,
+        scripts: &[ScriptUses],
+        evidence: &ReferenceGroups,
+        known: &HashMap<i32, HashSet<Type>>,
+    ) {
+        let components: HashSet<_> = self.registry.components.values().copied().collect();
+        let mut typed = Vec::new();
+        let mut unused = Vec::new();
+        for script in scripts {
+            typed.clear();
+            unused.clear();
+            for i in script.literals.clone() {
+                let (id, value) = self.literals[i];
+                let root = self.root(id);
+                let node = &self.nodes[root];
+                if node.conflict || node.numeric || value < 0 {
+                    continue;
+                }
+                match node.ty {
+                    None if node.unused_local => unused.push((root, value)),
+                    Some(ty @ (Type::Graphic | Type::Component | Type::Enum)) => {
+                        typed.push((ty, value))
+                    }
+                    _ => {}
+                }
+            }
+            if unused.is_empty() {
+                continue;
+            }
+            typed.extend(
+                script
+                    .named_components
+                    .iter()
+                    .map(|&id| (Type::Component, id)),
+            );
+            for &(root, value) in &unused {
+                let seen = |ty| known.get(&value).is_some_and(|types| types.contains(&ty));
+                let component = value >> 16 != 0
+                    && components.contains(&value)
+                    && typed
+                        .iter()
+                        .any(|&(ty, id)| ty == Type::Component && id >> 16 == value >> 16);
+                let graphic = seen(Type::Graphic)
+                    && typed.iter().any(|&(ty, id)| {
+                        ty == Type::Graphic && (id == value || evidence.related_sprites(id, value))
+                    });
+                let middle_enum = seen(Type::Enum)
+                    && value < i32::MAX
+                    && typed.contains(&(Type::Enum, value - 1))
+                    && typed.contains(&(Type::Enum, value + 1));
+                self.nodes[root].ty = match (component, graphic, middle_enum) {
+                    (true, false, false) => Some(Type::Component),
+                    (false, true, false) => Some(Type::Graphic),
+                    (false, false, true) => Some(Type::Enum),
+                    _ => None,
+                };
             }
         }
     }
@@ -414,7 +482,8 @@ impl Inference<'_> {
     fn infer_colours(&mut self) {
         let mut known = HashMap::new();
         let mut unresolved = Vec::new();
-        for (id, value) in mem::take(&mut self.literals) {
+        for i in 0..self.literals.len() {
+            let (id, value) = self.literals[i];
             let root = self.root(id);
             let node = &self.nodes[root];
             if node.ty.is_none() && !node.numeric && !node.non_int && !node.conflict {
@@ -438,8 +507,15 @@ impl Inference<'_> {
     fn declarations(&mut self, body: &[Statement], scope: &mut Scope) {
         for statement in body {
             match statement {
-                Statement::VarDeclaration { name, var_type, .. } => {
+                Statement::VarDeclaration {
+                    name,
+                    var_type,
+                    value,
+                    ..
+                } => {
                     let id = self.node(*var_type);
+                    self.nodes[id].unused_local =
+                        *var_type == Type::Int && matches!(value, Some(Expr::IntLiteral(2..)));
                     scope.locals.insert(name.clone(), id);
                     scope.symbols.define(
                         name.clone(),
@@ -516,7 +592,13 @@ impl Inference<'_> {
 
     fn expr(&mut self, expr: &Expr, scope: &Scope, hint: Option<Type>) -> Vec<usize> {
         let values = match expr {
-            Expr::LocalVar(name, _) => scope.locals.get(name).copied().into_iter().collect(),
+            Expr::LocalVar(name, _) => {
+                let local = scope.locals.get(name).copied();
+                if let Some(id) = local {
+                    self.nodes[id].unused_local = false;
+                }
+                local.into_iter().collect()
+            }
             Expr::IntLiteral(value) => {
                 let id = self.node(hint.unwrap_or(Type::Int));
                 self.literals.push((id, *value));
@@ -748,10 +830,15 @@ impl Inference<'_> {
             _ => vec![self.node(hint.unwrap_or(Type::Int))],
         };
         if let (Some(ty), [value]) = (hint, values.as_slice()) {
-            if let Expr::Identifier(name) | Expr::StringLiteral(name) = expr
-                && let Some(id) = self.registry.lookup_entity_id_typed(name, ty)
-            {
-                self.literals.push((*value, id));
+            if let Expr::Identifier(name) | Expr::StringLiteral(name) = expr {
+                if let Some(id) = self.registry.lookup_entity_id_typed(name, ty) {
+                    self.literals.push((*value, id));
+                } else if ty == Type::Component
+                    && let Some(id) = self.registry.lookup_reference(name, ty)
+                {
+                    // Keep component names local so they cannot affect return types in other scripts.
+                    self.named_components.push(id);
+                }
             }
             let target = self.parameter(ty);
             self.join(*value, target);
@@ -883,6 +970,7 @@ pub fn infer(
         nodes: Vec::new(),
         literals: Vec::new(),
         switch_cases: HashMap::new(),
+        named_components: Vec::new(),
         scopes: HashMap::new(),
         vars: HashMap::new(),
         orders: HashMap::new(),
@@ -945,6 +1033,7 @@ pub fn infer(
         scripts.push(ScriptUses {
             literals: start..inference.literals.len(),
             switches: mem::take(&mut inference.switch_cases),
+            named_components: mem::take(&mut inference.named_components),
         });
     }
     let keys: HashMap<i32, String> = files
@@ -977,9 +1066,10 @@ pub fn infer(
         }
     }
     inference.infer_coords(&scripts);
-    inference.infer_references(references);
+    let known = inference.infer_references(references);
     inference.infer_switches(&scripts);
     inference.infer_colours();
+    inference.infer_unused_locals(&scripts, references, &known);
 
     let vars: Vec<_> = inference
         .vars
