@@ -107,24 +107,53 @@ impl Source {
     }
 }
 
+pub(crate) fn script_parts(name: &str) -> Option<(&str, &str)> {
+    name.strip_prefix('[')?
+        .strip_suffix(']')?
+        .split_once(',')
+        .filter(|(trigger, script)| !trigger.is_empty() && !script.is_empty())
+}
+
 pub fn script_key(name: &str) -> String {
-    let (trigger, name) = name
-        .strip_prefix('[')
-        .and_then(|name| name.strip_suffix(']'))
-        .and_then(|name| name.split_once(','))
-        .unwrap_or(("proc", name));
-    format!("[{trigger},{}]", identifier_form(name))
+    match script_parts(name) {
+        Some((trigger, script)) => format!("[{trigger},{}]", identifier_form(script)),
+        None => identifier_form(name),
+    }
+}
+
+pub(crate) fn placeholder_id(name: &str) -> Option<i32> {
+    name.strip_prefix("clientscript_")?
+        .parse::<i32>()
+        .ok()
+        .filter(|id| *id >= 0)
+}
+
+pub(crate) fn opposite_trigger(trigger: &str) -> Option<&'static str> {
+    match trigger {
+        "proc" => Some("clientscript"),
+        "clientscript" => Some("proc"),
+        _ => None,
+    }
 }
 
 pub fn script_ids(pack: &Path) -> Result<HashMap<String, i32>> {
     let mut ids = HashMap::new();
+    let mut used = HashSet::new();
     for line in fs::read_to_string(pack.join("clientscript.pack"))?.lines() {
         if let Some((id, name)) = line.split_once('=') {
-            let key = script_key(name);
-            if ids
-                .insert(key.clone(), id.parse::<i32>().map_err(invalid)?)
-                .is_some()
-            {
+            let (trigger, script) = script_parts(name)
+                .ok_or_else(|| invalid(format!("Missing clientscript trigger for {name}")))?;
+            let key = format!("[{trigger},{}]", identifier_form(script));
+            let id = id.parse::<i32>().map_err(invalid)?;
+            if placeholder_id(script).is_some_and(|expected| expected != id) {
+                return Err(invalid(format!(
+                    "Clientscript ID {id} conflicts with {key}"
+                )));
+            }
+            if !used.insert(id) {
+                return Err(invalid(format!("Duplicate clientscript ID {id}")));
+            }
+            if ids.insert(key.clone(), id).is_some() {
                 return Err(invalid(format!("Duplicate clientscript name {key}")));
             }
         }
@@ -153,14 +182,25 @@ fn register_sources(
     registry: &mut SymbolRegistry,
 ) -> Result<Vec<(i32, String)>> {
     let mut ids = script_ids(pack)?;
-    let mut next = ids.values().copied().max().unwrap_or(-1) + 1;
+    let mut used: HashSet<_> = ids.values().copied().collect();
+    let mut next = used.iter().copied().max().unwrap_or(-1) + 1;
+    let mut declared = HashSet::new();
     for source in sources {
         for script in &source.file.scripts {
-            if let Some(id) = script
-                .name
-                .strip_prefix("clientscript_")
-                .and_then(|id| id.parse::<i32>().ok())
-            {
+            let key = format!("[{},{}]", script.trigger, script.name);
+            if !declared.insert(key.clone()) {
+                return Err(invalid(format!("Duplicate script {key}")));
+            }
+            if let Some(id) = placeholder_id(&script.name) {
+                if let std::collections::hash_map::Entry::Vacant(entry) = ids.entry(key) {
+                    if !used.insert(id) {
+                        return Err(invalid(format!(
+                            "Script {} conflicts with existing clientscript ID {id}",
+                            entry.key()
+                        )));
+                    }
+                    entry.insert(id);
+                }
                 next = next.max(
                     id.checked_add(1)
                         .ok_or_else(|| invalid("Clientscript ID overflow"))?,
@@ -169,21 +209,20 @@ fn register_sources(
         }
     }
     let mut new_ids = Vec::new();
-    let mut declared = HashSet::new();
     for source in sources {
         std::sync::Arc::make_mut(&mut registry.visibility)
             .declare_source(&source.path, &source.file);
         for script in &source.file.scripts {
             let key = format!("[{},{}]", script.trigger, script.name);
-            if !declared.insert(key.clone()) {
-                return Err(invalid(format!("Duplicate script {key}")));
-            }
-            if !ids.contains_key(&key)
-                && !script
-                    .name
-                    .strip_prefix("clientscript_")
-                    .is_some_and(|id| id.parse::<u32>().is_ok())
-            {
+            if !ids.contains_key(&key) {
+                if let Some(other) = opposite_trigger(&script.trigger) {
+                    let packed = format!("[{other},{}]", script.name);
+                    if ids.contains_key(&packed) && !declared.contains(&packed) {
+                        return Err(invalid(format!(
+                            "Declared {key}, but clientscript.pack contains {packed}"
+                        )));
+                    }
+                }
                 ids.insert(key.clone(), next);
                 new_ids.push((next, key));
                 next = next
@@ -324,7 +363,7 @@ pub fn registry(source_dir: &Path, pack: &Path) -> Result<SymbolRegistry> {
     let mut registry = SymbolRegistry::new();
     load_packs(&mut registry, pack).map_err(invalid)?;
     for (key, id) in script_ids(pack)? {
-        let (trigger, name) = key[1..key.len() - 1].split_once(',').unwrap();
+        let (trigger, name) = script_parts(&key).unwrap();
         registry
             .trigger_script_ids
             .insert(format!("{trigger}:{name}"), id);
@@ -555,21 +594,22 @@ pub fn register(
                 script.trigger
             )));
         }
-        let id = ids
-            .get(&format!("[{},{}]", script.trigger, script.name))
-            .or_else(|| ids.get(&script.name))
-            .copied()
-            .or_else(|| {
-                script
-                    .name
-                    .strip_prefix("clientscript_")
-                    .and_then(|id| id.parse::<i32>().ok())
-                    .filter(|id| *id >= 0)
-            })
-            .ok_or_else(|| invalid(format!("Missing clientscript ID for {}", script.name)))?;
-        registry
-            .preloaded_script_ids
-            .insert(format!("{}:{}", script.trigger, script.name), id);
+        let key = format!("[{},{}]", script.trigger, script.name);
+        let &id = ids
+            .get(&key)
+            .ok_or_else(|| invalid(format!("Missing clientscript ID for {key}")))?;
+        if placeholder_id(&script.name).is_some_and(|expected| id != expected)
+            || registry
+                .client_pack_ids
+                .entry(id)
+                .or_insert_with(|| key.clone())
+                != &key
+        {
+            return Err(invalid(format!(
+                "Script {key} conflicts with clientscript ID {id}"
+            )));
+        }
+        registry.set_script_id(&script.trigger, &script.name, id);
         registry.register_script(
             script.name.clone(),
             script.trigger.clone(),

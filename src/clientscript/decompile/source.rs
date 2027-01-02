@@ -17,6 +17,7 @@ use std::path::Path;
 
 #[derive(Clone, Default)]
 pub struct Signature {
+    pub called_as_proc: bool,
     pub params: [usize; 3],
     pub returns: [usize; 3],
     pub param_types: Vec<Type>,
@@ -69,15 +70,35 @@ pub fn infer_signatures(
     registry: &mut SymbolRegistry,
 ) -> Result<HashMap<u32, Signature>> {
     let mut signatures = signatures(scripts);
-    let ids: HashMap<_, _> = scripts
-        .keys()
-        .map(|&id| (script_key(names, id), id as i32))
-        .collect();
+    for hook in component_hooks {
+        if let Some(HookArg::Int(id)) = hook.first()
+            && let Ok(id) = u32::try_from(*id)
+        {
+            checked_key(names, id, &signatures, Some("clientscript"))?;
+        }
+    }
     // A caller may have populated the registry with the previous decompilation.
-    // Keep the pack IDs, but derive every signature from this set of scripts.
-    for key in ids.keys() {
-        let (trigger, name) = key[1..key.len() - 1].split_once(',').unwrap();
+    let mut ids = HashMap::new();
+    for &id in scripts.keys() {
+        let key = checked_key(names, id, &signatures, None)?;
+        let (trigger, name) = clientscript::script_parts(&key).unwrap();
+        if clientscript::placeholder_id(name) == Some(id as i32)
+            && let Some(other) = clientscript::opposite_trigger(trigger)
+        {
+            let old = format!("{other}:{name}");
+            registry.remove_script(other, name);
+            registry.trigger_script_ids.remove(&old);
+            registry.preloaded_script_ids.remove(&old);
+            if registry
+                .client_pack_ids
+                .get(&(id as i32))
+                .is_some_and(|entry| clientscript::script_parts(entry) == Some((other, name)))
+            {
+                registry.client_pack_ids.remove(&(id as i32));
+            }
+        }
         registry.remove_script(trigger, name);
+        ids.insert(key, id as i32);
     }
     let mut files = Vec::new();
     let mut sorted: Vec<_> = scripts.keys().copied().collect();
@@ -158,6 +179,7 @@ pub fn component_hook_text(
         bail!("A hook must start with its script");
     };
     let script = u32::try_from(*script).context("Hook with a negative script")?;
+    checked_key(names, script, signatures, Some("clientscript"))?;
     let mut text = script_name(names, script);
     if values.len() > 1 {
         let mut ints = signatures
@@ -213,8 +235,39 @@ pub fn script_key(names: &dyn Names, id: u32) -> String {
     clientscript::script_key(&names.name("clientscript", id))
 }
 
+fn checked_key(
+    names: &dyn Names,
+    id: u32,
+    signatures: &HashMap<u32, Signature>,
+    expected: Option<&str>,
+) -> Result<String> {
+    let mut key = script_key(names, id);
+    let name = match clientscript::script_parts(&key) {
+        Some(("proc" | "clientscript", name)) => name,
+        _ => key.as_str(),
+    };
+    if clientscript::placeholder_id(name) == Some(id as i32) {
+        // Only decompilation may supply a trigger. A void script with no
+        // incoming gosub can be a hook or a server-invoked clientscript.
+        let proc = signatures
+            .get(&id)
+            .is_some_and(|sig| sig.called_as_proc || sig.returns != [0; 3]);
+        let trigger = if proc { "proc" } else { "clientscript" };
+        key = format!("[{trigger},{name}]");
+    }
+    let (trigger, _) = clientscript::script_parts(&key)
+        .with_context(|| format!("Missing clientscript trigger for script {id} ({key})"))?;
+    if let Some(expected) = expected {
+        ensure!(
+            trigger == expected,
+            "Script {id} is registered as {key}, expected {expected}"
+        );
+    }
+    Ok(key)
+}
+
 pub fn signatures(scripts: &HashMap<u32, Script>) -> HashMap<u32, Signature> {
-    scripts
+    let mut signatures: HashMap<_, _> = scripts
         .iter()
         .map(|(&id, script)| {
             let mut returns = [0; 3];
@@ -249,7 +302,17 @@ pub fn signatures(scripts: &HashMap<u32, Script>) -> HashMap<u32, Signature> {
                 },
             )
         })
-        .collect()
+        .collect();
+    for script in scripts.values() {
+        for (&op, &operand) in script.operations.iter().zip(&script.int_operands) {
+            if op == Opcode::GosubWithParams
+                && let Some(sig) = signatures.get_mut(&(operand as u32))
+            {
+                sig.called_as_proc = true;
+            }
+        }
+    }
+    signatures
 }
 
 #[derive(Clone)]
@@ -323,6 +386,12 @@ fn decompile_source(
     let sig = signatures
         .get(&id)
         .with_context(|| format!("Missing signature for script {id}"))?;
+    let key = checked_key(
+        names,
+        id,
+        signatures,
+        (sig.returns != [0; 3]).then_some("proc"),
+    )?;
     if !sig.param_types.is_empty() && sig.param_types.len() != sig.params.iter().sum::<usize>() {
         bail!("Parameter types do not match stack counts for script {id}");
     }
@@ -379,7 +448,7 @@ fn decompile_source(
         script.name.is_empty(),
         "Named bytecode requires an explicit source name"
     );
-    let mut out = format!("{}(", script_key(names, id));
+    let mut out = format!("{key}(");
     let base_names = ["int", "string", "long"];
     let mut params = Vec::new();
     let mut slots = [0; 3];
@@ -828,10 +897,12 @@ impl Decompiler<'_> {
                 );
             }
             Opcode::GosubWithParams => {
+                let id = u32::try_from(operand).context("Negative proc ID")?;
+                checked_key(self.names, id, self.signatures, Some("proc"))?;
                 let signature = self
                     .signatures
-                    .get(&(operand as u32))
-                    .context("Missing called clientscript")?;
+                    .get(&id)
+                    .with_context(|| format!("Missing called proc {id}"))?;
                 let mut args = self.args(signature.params, pc);
                 let parameters = parameter_types(signature);
                 self.arguments(&mut args, &parameters, false);
@@ -839,7 +910,7 @@ impl Decompiler<'_> {
                 self.expression(
                     format!(
                         "~{}({})",
-                        script_name(self.names, operand as u32),
+                        script_name(self.names, id),
                         args.iter()
                             .map(|v| v.text.as_str())
                             .collect::<Vec<_>>()
@@ -912,6 +983,13 @@ impl Decompiler<'_> {
                         0
                     };
                     types = clientscript::hook_types(signature, triggers, explicit);
+                    // The first integer argument is the callback ID. A negative ID clears the hook.
+                    if let Some(slot) = self.stack[0].len().checked_sub(counts(&types)[0])
+                        && let Some(id) = self.stack[0][slot].int
+                        && let Ok(id) = u32::try_from(id)
+                    {
+                        checked_key(self.names, id, self.signatures, Some("clientscript"))?;
+                    }
                 }
                 if command.kind == CommandKind::Enum {
                     let n = self.stack[0].len();

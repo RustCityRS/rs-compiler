@@ -94,26 +94,7 @@ pub fn editor_project_for_scope(
     );
     let paths = sources::script_files(&dir, scope.extension())?;
     let files = read_sources(&paths)?;
-    for id in project.open_all(files) {
-        if client {
-            let ids = project
-                .document(id)
-                .and_then(|doc| doc.syntax())
-                .into_iter()
-                .flat_map(|file| &file.scripts)
-                .filter_map(|script| {
-                    script
-                        .name
-                        .strip_prefix("clientscript_")
-                        .and_then(|id| id.parse::<i32>().ok())
-                        .map(|id| (script.trigger.clone(), script.name.clone(), id))
-                })
-                .collect::<Vec<_>>();
-            for (trigger, name, id) in ids {
-                project.registry.set_script_id(&trigger, &name, id);
-            }
-        }
-    }
+    project.open_all(files);
     if !client {
         let paths = sources::script_files(&dir, "cs2")?
             .into_iter()

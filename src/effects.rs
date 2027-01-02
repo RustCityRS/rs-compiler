@@ -110,10 +110,6 @@ impl Visitor<'_> {
                             .registry
                             .lookup_script_by_trigger("clientscript", target)
                             .is_none()
-                        && self
-                            .registry
-                            .lookup_script_by_trigger("proc", target)
-                            .is_none()
                     {
                         self.node.summary.incomplete = true;
                     }
@@ -376,7 +372,7 @@ impl Effects {
             .filter(|document| matches!(document.scope, Scope::Client | Scope::Global))
             .filter_map(|document| document.syntax())
             .flat_map(|file| &file.scripts)
-            .filter(|script| matches!(script.trigger.as_str(), "proc" | "clientscript"))
+            .filter(|script| script.trigger == "clientscript")
             .map(|script| script.name.clone())
             .collect::<HashSet<_>>();
         let mut nodes = Vec::new();
@@ -451,26 +447,14 @@ impl Effects {
             let mut callees = HashSet::new();
             for (trigger, name) in &node.calls {
                 let mut found = Vec::new();
-                let triggers = if trigger == "proc" && scope == Scope::Client {
-                    vec!["proc", "clientscript"]
-                } else {
-                    vec![trigger.as_str()]
+                let owners = [Scope::Global, node.scope];
+                let owners = match node.scope {
+                    Scope::Global | Scope::Lobby => &owners[1..],
+                    _ => &owners[..],
                 };
-                for trigger in triggers {
-                    let owners = [Scope::Global, node.scope];
-                    let owners = match node.scope {
-                        Scope::Global | Scope::Lobby => &owners[1..],
-                        _ => &owners[..],
-                    };
-                    for &owner in owners {
-                        if let Some(ids) =
-                            definitions.get(&(owner, trigger.to_owned(), name.clone()))
-                        {
-                            found.extend(ids.iter().copied());
-                        }
-                    }
-                    if !found.is_empty() {
-                        break;
+                for &owner in owners {
+                    if let Some(ids) = definitions.get(&(owner, trigger.to_owned(), name.clone())) {
+                        found.extend(ids.iter().copied());
                     }
                 }
                 found.sort_unstable();

@@ -222,7 +222,7 @@ impl<'a> TypeChecker<'a> {
         if self.stack_returns
             && let Some(info) = triggers::lookup(trigger)
         {
-            if info.params.is_some() && !script.return_types.is_empty() {
+            if trigger != "proc" && !script.return_types.is_empty() {
                 self.error(
                     script.line,
                     msg::fmt(msg::SCRIPT_TRIGGER_NO_RETURNS, &[trigger]),
@@ -956,6 +956,15 @@ impl<'a> TypeChecker<'a> {
             self.error(line, message);
             return Some(Type::Error);
         }
+        if let Some(ty @ (Type::ClientScript | Type::Proc)) = hint
+            && let Expr::Identifier(name) | Expr::StringLiteral(name) = expr
+        {
+            if self.registry.lookup_reference(name, ty).is_none() {
+                self.error(line, format!("Unknown {} '{name}'", ty.name()));
+                return Some(Type::Error);
+            }
+            return Some(ty);
+        }
         if self.lobby
             && let Some(form) = self.secondary_pointer(expr)
         {
@@ -1392,6 +1401,9 @@ impl<'a> TypeChecker<'a> {
                     .iter()
                     .enumerate()
                     .map(|(i, a)| {
+                        if resolved && i == 0 {
+                            return Some(Type::ClientScript);
+                        }
                         if let Expr::IntLiteral(code) = a
                             && is_type_argument(self.registry, lookup_name, i)
                         {
@@ -1496,7 +1508,6 @@ impl<'a> TypeChecker<'a> {
                 let script_sym = self
                     .registry
                     .lookup_script_by_trigger("proc", name)
-                    .or_else(|| self.registry.lookup_script_by_trigger("clientscript", name))
                     .cloned();
 
                 if self.registry.proc_script_id(name).is_none() && script_sym.is_none() {
@@ -1658,15 +1669,7 @@ impl<'a> TypeChecker<'a> {
                     .contains(name.trim_start_matches('.'));
             }
             CallKind::Proc if name == "return" => return self.stack_returns,
-            CallKind::Proc
-                if self
-                    .registry
-                    .lookup_script_by_trigger("proc", name)
-                    .is_some() =>
-            {
-                "proc"
-            }
-            CallKind::Proc => "clientscript",
+            CallKind::Proc => "proc",
             CallKind::Jump => "label",
         };
         self.registry
@@ -1688,8 +1691,7 @@ impl<'a> TypeChecker<'a> {
                     }
                     Expr::ProcCall { name, .. } => self
                         .registry
-                        .lookup_script_by_trigger("proc", name)
-                        .or_else(|| self.registry.lookup_script_by_trigger("clientscript", name)),
+                        .lookup_script_by_trigger("proc", name),
                     Expr::CommandCall { name, args, .. } => {
                         let name = name.trim_start_matches('.');
                         if !self.registry.stack_commands.contains(name)
@@ -1722,10 +1724,7 @@ impl<'a> TypeChecker<'a> {
         for (arg, ty) in args.iter().zip(types) {
             match arg {
                 Expr::ProcCall { name, .. } => {
-                    let symbol = self
-                        .registry
-                        .lookup_script_by_trigger("proc", name)
-                        .or_else(|| self.registry.lookup_script_by_trigger("clientscript", name))?;
+                    let symbol = self.registry.lookup_script_by_trigger("proc", name)?;
                     let SymbolKind::Script { return_types, .. } = &symbol.kind else {
                         return None;
                     };
@@ -2011,7 +2010,9 @@ impl<'a> TypeChecker<'a> {
         actual == expected
             || matches!(actual, Type::Any | Type::Error)
             || matches!(expected, Type::Any | Type::Error)
-            || (actual == Type::Int && expected.base_type() == BaseVarType::Integer)
+            || (actual == Type::Int
+                && expected.base_type() == BaseVarType::Integer
+                && !matches!(expected, Type::Proc | Type::ClientScript))
             || (expected == Type::Int && actual.base_type() == BaseVarType::Integer)
             || matches!(
                 (actual, expected),
@@ -2046,6 +2047,9 @@ impl<'a> TypeChecker<'a> {
         // Rule 5: Any actual also matches (symmetric with rule 1)
         if actual == Type::Any {
             return true;
+        }
+        if matches!(expected, Type::Proc | Type::ClientScript) {
+            return false;
         }
         // Rule 6: Int widens to any integer-base named type. Scripts use
         // `def_int` for computed IDs (interface, component, npc, etc.) and

@@ -123,7 +123,13 @@ impl<'a> Compiler<'a> {
         let id = self
             .registry
             .script_id_for_trigger(&script.trigger, &script.name)
-            .or_else(|| self.registry.script_id(&script.name))
+            .or_else(|| {
+                if self.client {
+                    None
+                } else {
+                    self.registry.script_id(&script.name)
+                }
+            })
             .unwrap_or(-1);
         let full_name = format!("[{},{}]", script.trigger, script.name);
         let mut compiled = CompiledScript::new(full_name, id);
@@ -567,7 +573,6 @@ impl<'a> Compiler<'a> {
                     Expr::ProcCall { name, .. } => self
                         .registry
                         .lookup_script_by_trigger("proc", name)
-                        .or_else(|| self.registry.lookup_script_by_trigger("clientscript", name))
                         .and_then(|sym| {
                             if let SymbolKind::Script { return_types, .. } = &sym.kind {
                                 Some(return_types.clone())
@@ -1348,12 +1353,7 @@ impl<'a> Compiler<'a> {
                 let jump = matches!(expr, Expr::JumpCall { .. });
                 let symbol = self
                     .registry
-                    .lookup_script_by_trigger(if jump { "label" } else { "proc" }, name)
-                    .or_else(|| {
-                        (!jump)
-                            .then(|| self.registry.lookup_script_by_trigger("clientscript", name))
-                            .flatten()
-                    });
+                    .lookup_script_by_trigger(if jump { "label" } else { "proc" }, name);
                 let signature = symbol.and_then(|symbol| match &symbol.kind {
                     SymbolKind::Script {
                         param_types,
@@ -1544,8 +1544,11 @@ impl<'a> Compiler<'a> {
                 // go directly to trigger-specific script ID lookup.
                 if let Some(hint) = type_hint {
                     let trigger_opt: Option<&'static str> = match hint {
-                        Type::Proc => Some("proc"),
-                        Type::ClientScript => Some("clientscript"),
+                        Type::Proc | Type::ClientScript => {
+                            let id = self.registry.lookup_reference(name, hint).unwrap_or(-1);
+                            out.push(Instruction::push_int(id));
+                            return;
+                        }
                         Type::Label => Some("label"),
                         Type::Queue => Some("queue"),
                         Type::SoftTimer => Some("softtimer"),
@@ -1963,11 +1966,7 @@ impl<'a> Compiler<'a> {
                 // infinite recursion at runtime. The type checker emits an
                 // error diagnostic for unresolved procs, so `-1` here only
                 // fires in paths that already produced an error.
-                let script_id = self
-                    .registry
-                    .proc_script_id(name)
-                    .or_else(|| self.registry.script_id_for_trigger("clientscript", name))
-                    .unwrap_or(-1);
+                let script_id = self.registry.proc_script_id(name).unwrap_or(-1);
                 out.push(Instruction::gosub_with_params(script_id));
             }
 
@@ -2326,7 +2325,7 @@ impl<'a> Compiler<'a> {
                     |ty| self.type_to_type_char(*ty),
                 ),
             Expr::ProcCall { name, .. } => {
-                if let Some(sym) = self.registry.lookup_script(name)
+                if let Some(sym) = self.registry.lookup_script_by_trigger("proc", name)
                     && let SymbolKind::Script { return_types, .. } = &sym.kind
                     && let Some(rt) = return_types.first()
                 {

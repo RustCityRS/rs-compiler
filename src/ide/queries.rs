@@ -289,10 +289,8 @@ impl Project {
             return index
                 .symbols()
                 .filter(|symbol| {
-                    matches!(
-                        symbol.kind,
-                        SymbolKind::ClientScript | SymbolKind::Procedure
-                    ) && symbol.scope == Some(Scope::Client)
+                    symbol.kind == SymbolKind::ClientScript
+                        && symbol.scope == Some(Scope::Client)
                         && symbol.name.starts_with(prefix)
                 })
                 .take(limit)
@@ -373,7 +371,7 @@ impl Project {
                 SymbolKind::GameVariable => self.registry.lookup_game_var(&symbol.name).is_some_and(|variable| {
                     matches!(&variable.kind, RegistryKind::GameVar { category, .. } if self.registry.visibility.check(&document.label, category, &symbol.name, true).is_some())
                 }),
-                SymbolKind::Config => symbol.value_type.is_some_and(|ty| self.registry.visibility.typed(&document.label, &symbol.name, ty, &self.registry).is_some()),
+                SymbolKind::Config => symbol.value_type.is_some_and(|ty| self.registry.visibility.typed(&document.label, &symbol.name, ty).is_some()),
                 _ => false,
             };
             if inaccessible {
@@ -445,7 +443,7 @@ impl Project {
                                 && self
                                     .registry
                                     .visibility
-                                    .typed(&document.label, name, *ty, &self.registry)
+                                    .typed(&document.label, name, *ty)
                                     .is_none()
                         })
                 })

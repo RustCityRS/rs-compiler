@@ -19,10 +19,114 @@ impl Names for TestNames {
             "[proc,value]".into()
         } else if kind == "clientscript" && id == 2 {
             "[clientscript,callback]".into()
+        } else if kind == "clientscript" {
+            format!("[proc,clientscript_{id}]")
         } else {
             format!("{kind}_{id}")
         }
     }
+}
+
+fn test_ids(last: u32) -> HashMap<String, i32> {
+    (1..=last)
+        .map(|id| (TestNames.name("clientscript", id), id as i32))
+        .collect()
+}
+
+#[test]
+fn inference_rejects_missing_or_inconsistent_triggers() {
+    struct Mislabeled(u32, &'static str);
+    impl Names for Mislabeled {
+        fn name(&self, kind: &str, id: u32) -> String {
+            if kind == "clientscript" && id == self.0 {
+                self.1.into()
+            } else {
+                TestNames.name(kind, id)
+            }
+        }
+    }
+
+    let format = Format::parse(
+        "0=PushConstantInt\n3=PushConstantString\n21=Return\n40=GosubWithParams\n1407=set_hook\n",
+    )
+    .unwrap();
+    let mut registry = SymbolRegistry::new();
+    let params = vec![Type::ClientScript, Type::String];
+    registry.register_command("set_hook".into(), 1407, params.clone(), vec![]);
+    registry.set_command_behavior("set_hook", true, Some(false), None);
+    let commands = [clientscript::Command {
+        opcode: 1407,
+        name: "set_hook".into(),
+        params,
+        returns: vec![],
+        component_last: false,
+        kind: clientscript::CommandKind::Hook,
+    }];
+    let source = Source::parse(
+        "[proc,value]\n~clientscript_3;\nset_hook(callback, \"\");\n\
+         [clientscript,callback]\n[proc,clientscript_3]\n\
+         [proc,clientscript_4]()(int)\nreturn(3);\n[proc,clientscript_5]\n~clientscript_3;\n",
+        Path::new("triggers.cs2"),
+    )
+    .unwrap();
+    clientscript::register(&source.file, &test_ids(5), &mut registry).unwrap();
+    let scripts = source
+        .compile(&registry, &format)
+        .unwrap()
+        .into_iter()
+        .map(|(id, bytes)| (id as u32, Script::decode(&bytes, &format).unwrap()))
+        .collect();
+    let infer = |names: &dyn Names, hook| {
+        decompile::infer_signatures(
+            &scripts,
+            &[vec![HookArg::Int(hook)]],
+            names,
+            &HashMap::new(),
+            &commands,
+            &mut registry.clone(),
+        )
+    };
+    for (id, name, expected) in [
+        (3, "[clientscript,clientscript_3]", "proc"),
+        (4, "clientscript_4", "proc"),
+        (5, "[proc,clientscript_5]", "clientscript"),
+        (5, "clientscript_5", "clientscript"),
+    ] {
+        let names = Mislabeled(id, name);
+        let signatures = infer(&names, 2).unwrap();
+        let text = decompile::decompile(
+            &scripts[&id],
+            id,
+            &names,
+            &signatures,
+            &HashMap::new(),
+            &commands,
+            &registry,
+        )
+        .unwrap();
+        assert!(
+            text.starts_with(&format!("[{expected},clientscript_{id}]")),
+            "{text}"
+        );
+    }
+    infer(&TestNames, 5).unwrap();
+    for (id, name, expected) in [
+        (1, "value", "Missing clientscript trigger"),
+        (2, "[proc,callback]", "expected clientscript"),
+        (3, "[clientscript,called]", "expected proc"),
+        (4, "[clientscript,returning]", "expected proc"),
+    ] {
+        let result = infer(&Mislabeled(id, name), -1);
+        let error = result.err().expect("accepted incorrect trigger");
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
+    }
+    let error = infer(&TestNames, 3)
+        .err()
+        .expect("proc used as an interface hook");
+    assert!(
+        error.to_string().contains("expected clientscript"),
+        "{error:#}"
+    );
 }
 
 #[test]
@@ -1078,12 +1182,7 @@ fn switch_keys_can_identify_a_parameter_through_a_typed_return_slot() {
     )
     .unwrap();
     let mut compiler = registry.clone();
-    clientscript::register(
-        &source.file,
-        &HashMap::from([("value".into(), 1)]),
-        &mut compiler,
-    )
-    .unwrap();
+    clientscript::register(&source.file, &test_ids(6), &mut compiler).unwrap();
     let original = source.compile(&compiler, &format).unwrap();
     let scripts = original
         .iter()
@@ -1421,12 +1520,7 @@ fn colour_evidence_applies_across_scripts_and_respects_numeric_uses() {
         Path::new("colours.cs2"),
     )
     .unwrap();
-    clientscript::register(
-        &source.file,
-        &HashMap::from([("value".into(), 1)]),
-        &mut registry,
-    )
-    .unwrap();
+    clientscript::register(&source.file, &test_ids(6), &mut registry).unwrap();
     let scripts = source
         .compile(&registry, &format)
         .unwrap()
@@ -1503,12 +1597,7 @@ fn uncalled_coordinate_returns_use_local_map_squares_without_source_signatures()
     .unwrap();
     registry.register_entity_id("other".into(), Type::Obj, 41421596);
     let mut compiler = registry.clone();
-    clientscript::register(
-        &source.file,
-        &HashMap::from([("value".into(), 1)]),
-        &mut compiler,
-    )
-    .unwrap();
+    clientscript::register(&source.file, &test_ids(10), &mut compiler).unwrap();
     let original = source.compile(&compiler, &format).unwrap();
     let scripts = original
         .iter()

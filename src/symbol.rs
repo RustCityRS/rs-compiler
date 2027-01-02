@@ -531,7 +531,8 @@ pub struct SymbolRegistry {
     pub(crate) interface_ids: HashMap<String, i32>,
     /// Scripts defined below `#testscript` — keyed by "trigger:name".
     pub(crate) test_scripts: HashSet<String>,
-    /// Next available script ID.
+    /// Includes every CS2 trigger so an unnamed callback cannot claim a packed proc ID.
+    pub(crate) client_pack_ids: HashMap<i32, String>,
     pub(crate) client_script_params: HashMap<String, Vec<Type>>,
     pub(crate) client_reference_files: Vec<std::path::PathBuf>,
     pub(crate) next_script_id: i32,
@@ -760,6 +761,7 @@ impl SymbolRegistry {
             components: HashMap::new(),
             interface_ids: HashMap::new(),
             test_scripts: HashSet::new(),
+            client_pack_ids: HashMap::new(),
             client_script_params: HashMap::new(),
             client_reference_files: Vec::new(),
             next_script_id: 0,
@@ -932,9 +934,7 @@ impl SymbolRegistry {
                 .split_once(':')
                 .and_then(|(iface, com)| self.lookup_component(iface, com))
                 .or_else(|| self.lookup_entity_id_typed(name, expected)),
-            Type::ClientScript => self
-                .script_id_for_trigger("clientscript", name)
-                .or_else(|| self.script_id_for_trigger("proc", name)),
+            Type::ClientScript => self.script_id_for_trigger("clientscript", name),
             Type::Proc => self.proc_script_id(name),
             Type::Model | Type::Texture | Type::Category => self
                 .lookup_entity_id_typed(name, expected)

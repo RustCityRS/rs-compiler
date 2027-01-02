@@ -157,7 +157,9 @@ pub(crate) fn load_packs_with_commands(
     register_engine_constants(registry);
 
     load_commands(registry, &pack_dir.join(commands))?;
-    load_clientscript_pack(registry, &pack_dir.join("clientscript.pack"));
+    if pack_dir.join("clientscript.pack").is_file() {
+        load_clientscript_pack(registry, pack_dir).map_err(|error| error.to_string())?;
+    }
 
     load_game_vars(registry, &pack_dir.join("varp.pack"), "varp");
     load_game_vars(registry, &pack_dir.join("varn.pack"), "varn");
@@ -264,49 +266,17 @@ pub(crate) fn load_packs_with_commands(
 /// Load clientscript.pack: `id=[clientscript,name]` — registers CS2 script IDs
 /// directly so server-side RS2 can reference them by name
 /// (e.g. `runclientscript("playerdesign4_open_name_entry()")` resolves to 3943).
-pub(crate) fn load_clientscript_pack(registry: &mut SymbolRegistry, path: &Path) {
-    let text = match fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(_) => return,
-    };
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let (id_str, rest) = match line.split_once('=') {
-            Some(pair) => pair,
-            None => continue,
-        };
-        let id: i32 = match id_str.parse() {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        let rest = rest.trim();
-        if !rest.starts_with('[') || !rest.ends_with(']') {
-            continue;
-        }
-        let inner = &rest[1..rest.len() - 1];
-        let (trigger, name) = match inner.split_once(',') {
-            Some(pair) => pair,
-            None => continue,
-        };
-        if name.is_empty() {
-            continue;
-        }
-        if trigger == "clientscript" {
-            registry.script_ids.insert(name.to_string(), id);
+fn load_clientscript_pack(registry: &mut SymbolRegistry, pack_dir: &Path) -> io::Result<()> {
+    for (key, id) in clientscript::script_ids(pack_dir)? {
+        if let Some(("clientscript", name)) = clientscript::script_parts(&key) {
+            registry.script_ids.insert(name.to_owned(), id);
             registry
                 .trigger_script_ids
                 .insert(format!("clientscript:{name}"), id);
-        } else {
-            registry.script_ids.entry(name.to_string()).or_insert(id);
-            registry
-                .trigger_script_ids
-                .entry(format!("clientscript:{name}"))
-                .or_insert(id);
         }
+        registry.client_pack_ids.insert(id, key);
     }
+    Ok(())
 }
 
 pub(crate) fn load_clientscript_signatures(registry: &mut SymbolRegistry, dir: &Path) {

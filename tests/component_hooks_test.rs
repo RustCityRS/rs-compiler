@@ -23,6 +23,120 @@ fn registry(component_first: bool) -> SymbolRegistry {
 }
 
 #[test]
+fn client_calls_and_hooks_require_their_own_trigger() {
+    let format = Format::parse(
+        "0=PushConstantInt\n3=PushConstantString\n21=Return\n9007=if_setonvartransmit\n",
+    )
+    .unwrap();
+    for (trigger, body) in [
+        ("clientscript", "~callback;"),
+        (
+            "proc",
+            r#"if_setonvartransmit(panel:button, "callback()");"#,
+        ),
+        (
+            "proc",
+            r#"if_setonvartransmit(panel:button, callback, "");"#,
+        ),
+    ] {
+        let text = format!("[proc,entry]\n{body}\n[{trigger},callback]\n");
+        let source = Source::parse(&text, Path::new("hooks.cs2")).unwrap();
+        let mut registry = registry(true);
+        clientscript::register(
+            &source.file,
+            &HashMap::from([
+                ("[proc,entry]".into(), 1),
+                (format!("[{trigger},callback]"), 2),
+            ]),
+            &mut registry,
+        )
+        .unwrap();
+        let error = source.compile(&registry, &format).unwrap_err().to_string();
+        assert!(error.contains("callback"), "{body}: {error}");
+    }
+}
+
+#[test]
+fn hook_targets_keep_their_type_through_locals_and_arguments() {
+    for (body, valid) in [
+        (
+            r#"def_clientscript $h = handler; if_setonvartransmit(panel:button, $h, "");"#,
+            true,
+        ),
+        (r#"def_proc $p = helper; def_clientscript $h = $p;"#, false),
+        (
+            r#"def_int $h = helper; if_setonvartransmit(panel:button, $h, "");"#,
+            false,
+        ),
+        (
+            r#"if_setonvartransmit(panel:button, "wrapper(handler)");"#,
+            true,
+        ),
+        (
+            r#"if_setonvartransmit(panel:button, "wrapper(helper)");"#,
+            false,
+        ),
+    ] {
+        let path = Path::new("hooks.cs2");
+        let text = format!(
+            "[proc,entry]\n{body}\n[proc,helper]\n[clientscript,handler]\n[clientscript,wrapper](clientscript $cb)\n"
+        );
+        let source = Source::parse(&text, path).unwrap();
+        let mut registry = registry(true);
+        let ids = source
+            .file
+            .scripts
+            .iter()
+            .enumerate()
+            .map(|(id, s)| (format!("[{},{}]", s.trigger, s.name), id as i32))
+            .collect();
+        clientscript::register(&source.file, &ids, &mut registry).unwrap();
+        let mut checker = runec::typechecker::TypeChecker::new(&registry);
+        checker.check_file(&source.file, path);
+        assert_eq!(!checker.diagnostics.has_errors(), valid, "{body}");
+    }
+}
+
+#[test]
+fn component_hooks_never_use_proc_ids() {
+    let mut registry = registry(true);
+    let proc_id = registry.register_script("callback".into(), "proc".into(), vec![], vec![]);
+    for target in [
+        "callback".to_owned(),
+        proc_id.to_string(),
+        format!("script{proc_id}"),
+    ] {
+        assert!(clientscript::component_hook(&target, None, &registry).is_err());
+    }
+    let callback_id =
+        registry.register_script("callback".into(), "clientscript".into(), vec![], vec![]);
+    assert_eq!(
+        registry.lookup_reference("callback", Type::Proc),
+        Some(proc_id)
+    );
+    assert_eq!(
+        clientscript::component_hook("callback", None, &registry)
+            .unwrap()
+            .0,
+        [clientscript::HookArg::Int(callback_id)]
+    );
+}
+
+#[test]
+fn a_placeholder_cannot_claim_another_triggers_id() {
+    for (trigger, other) in [("proc", "clientscript"), ("clientscript", "proc")] {
+        let text = format!("[{trigger},clientscript_7]\n");
+        let source = Source::parse(&text, Path::new("placeholder.cs2")).unwrap();
+        for key in [format!("[{other},clientscript_7]"), "clientscript_7".into()] {
+            let ids = HashMap::from([(key, 7)]);
+            assert!(clientscript::register(&source.file, &ids, &mut registry(true)).is_err());
+        }
+        let ids = HashMap::from([(text.trim().to_owned(), 7)]);
+        clientscript::register(&source.file, &ids, &mut registry(true)).unwrap();
+    }
+}
+
+#[test]
 fn component_first_hooks_preserve_expanded_quoted_and_clearing_bytes() {
     let format = Format::parse(
         "0=PushConstantInt\n3=PushConstantString\n21=Return\n9007=if_setonvartransmit\n",

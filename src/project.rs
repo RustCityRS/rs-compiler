@@ -383,7 +383,7 @@ impl Project {
             return self.analysis(self.cached_diagnostics.clone(), false);
         }
         for (scope, trigger, name) in self.declarations.drain(..) {
-            if scope == Scope::Client && matches!(trigger.as_str(), "proc" | "clientscript") {
+            if scope == Scope::Client && trigger == "clientscript" {
                 self.registry.client_script_params.remove(&name);
             }
             self.registry.remove_script(&trigger, &name);
@@ -398,7 +398,6 @@ impl Project {
         for ((trigger, name), &id) in &self.allocated {
             used.insert(id, format!("{trigger}:{name}"));
         }
-        let mut next = used.keys().copied().max().unwrap_or(-1).checked_add(1);
         let mut declared = HashSet::new();
         for document in self.documents.values() {
             let visibility = Arc::make_mut(&mut self.registry.visibility);
@@ -410,6 +409,13 @@ impl Project {
                 if script.trigger == "command" {
                     continue;
                 }
+                if matches!(self.target, Target::Client(_))
+                    && document.scope == Scope::Client
+                    && let Some(id) = clientscript::placeholder_id(&script.name)
+                {
+                    used.entry(id)
+                        .or_insert_with(|| format!("{}:{}", script.trigger, script.name));
+                }
                 visibility.declare(&script.trigger, &script.name, document.scope);
                 self.declarations.push((
                     document.scope,
@@ -418,6 +424,7 @@ impl Project {
                 ));
             }
         }
+        let mut next = used.keys().copied().max().unwrap_or(-1).checked_add(1);
         clientscript::hooks::register_callbacks(
             &mut self.registry,
             self.documents
@@ -519,7 +526,39 @@ impl Project {
                 }
                 let allocated_key = (script.trigger.clone(), script.name.clone());
                 let supplied = self.registry.preloaded_script_ids.get(&key).copied();
+                let placeholder = if matches!(self.target, Target::Client(_)) {
+                    if supplied.is_none()
+                        && let Some(other) = clientscript::opposite_trigger(&script.trigger)
+                        && self
+                            .registry
+                            .preloaded_script_ids
+                            .contains_key(&format!("{other}:{}", script.name))
+                        && !self
+                            .allocated
+                            .contains_key(&(other.to_string(), script.name.clone()))
+                        && !self
+                            .declarations
+                            .iter()
+                            .any(|(_, trigger, name)| trigger == other && name == &script.name)
+                    {
+                        diagnostics.error(
+                            document.label.clone(),
+                            script.line,
+                            1,
+                            format!(
+                                "Expected [{other},{}], found [{},{}]",
+                                script.name, script.trigger, script.name
+                            ),
+                            Phase::SymbolRegistration,
+                        );
+                        continue;
+                    }
+                    clientscript::placeholder_id(&script.name)
+                } else {
+                    None
+                };
                 let id = supplied
+                    .or(placeholder)
                     .or_else(|| self.allocated.get(&allocated_key).copied())
                     .or(next);
                 let Some(id) = id.filter(|id| *id >= 0) else {

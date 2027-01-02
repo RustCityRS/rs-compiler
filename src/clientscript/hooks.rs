@@ -84,15 +84,13 @@ pub fn component_hook(
         unreachable!()
     };
     let (script, params) = match &values[0] {
-        Expr::IntLiteral(id) => (*id, Vec::new()),
+        Expr::IntLiteral(_) => return Err("Expected clientscript name".into()),
         Expr::Identifier(name) => {
             let id = registry
                 .lookup_reference(name, Type::ClientScript)
-                .or_else(|| name.strip_prefix("script")?.parse().ok())
                 .ok_or_else(|| format!("Unknown clientscript '{name}'"))?;
             let params = match registry
                 .lookup_script_by_trigger("clientscript", name)
-                .or_else(|| registry.lookup_script_by_trigger("proc", name))
                 .map(|symbol| &symbol.kind)
             {
                 Some(SymbolKind::Script { param_types, .. }) => param_types.clone(),
@@ -236,7 +234,6 @@ pub(crate) fn lower(
             if let (Expr::Identifier(target), Expr::Tuple(args)) = (&values[0], &values[1])
                 && let Some(SymbolKind::Script { param_types, .. }) = registry
                     .lookup_script_by_trigger("clientscript", target)
-                    .or_else(|| registry.lookup_script_by_trigger("proc", target))
                     .map(|symbol| &symbol.kind)
             {
                 let expanded = expand(&values, registry, locals);
@@ -305,19 +302,12 @@ pub(crate) fn register_callbacks<'a>(
     registry: &mut SymbolRegistry,
     scripts: impl Iterator<Item = &'a ScriptDeclaration>,
 ) {
-    let mut scripts: Vec<_> = scripts
-        .filter(|script| matches!(script.trigger.as_str(), "proc" | "clientscript"))
-        .collect();
-    scripts.sort_by_key(|script| script.trigger == "clientscript");
-    for script in scripts {
+    for script in scripts.filter(|script| script.trigger == "clientscript") {
         let id = registry
             .script_id_for_trigger("clientscript", &script.name)
             .or_else(|| {
-                script
-                    .name
-                    .strip_prefix("clientscript_")
-                    .and_then(|id| id.parse::<i32>().ok())
-                    .filter(|id| *id >= 0)
+                super::placeholder_id(&script.name)
+                    .filter(|id| !registry.client_pack_ids.contains_key(id))
             });
         if let Some(id) = id {
             registry.register_clientscript(
@@ -429,7 +419,7 @@ pub(crate) fn server_call(
     }))
 }
 
-/// What the script a hook runs takes: a hook is a clientscript before it's a proc.
+/// Parameter hints for the clientscript invoked by a hook.
 pub(crate) fn argument_hints(
     registry: &SymbolRegistry,
     script: &str,
@@ -438,7 +428,6 @@ pub(crate) fn argument_hints(
 ) -> Vec<Option<Type>> {
     match registry
         .lookup_script_by_trigger("clientscript", script)
-        .or_else(|| registry.lookup_script_by_trigger("proc", script))
         .map(|symbol| &symbol.kind)
     {
         Some(SymbolKind::Script { param_types, .. }) => {

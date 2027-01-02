@@ -831,8 +831,7 @@ impl Index {
                         .copied();
                     let id = declaration.or_else(|| {
                         if hook_callback(range) {
-                            return lookup(&key(Scope::Client, "clientscript", &token.value))
-                                .or_else(|| lookup(&key(Scope::Client, "proc", &token.value)));
+                            return lookup(&key(Scope::Client, "clientscript", &token.value));
                         }
                         let previous = i.checked_sub(1).map(|j| significant[j].0.kind);
                         match previous {
@@ -952,11 +951,9 @@ impl Index {
                     Some(Kind::ConstantVar) => find(format!("constant:{}", token.value)),
                     Some(Kind::GameVar) => find(format!("gamevar:{}", token.value)),
                     _ => match expected {
-                        Some(Type::ClientScript) => {
-                            script("clientscript").or_else(|| script("proc"))
-                        }
                         Some(
-                            Type::Proc
+                            Type::ClientScript
+                            | Type::Proc
                             | Type::Label
                             | Type::Queue
                             | Type::Timer

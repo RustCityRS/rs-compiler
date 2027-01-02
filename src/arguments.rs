@@ -29,9 +29,7 @@ pub fn expression_types(expr: &Expr, registry: &SymbolRegistry, locals: &SymbolT
         Expr::Identifier(name) => registry
             .lookup_command(name.trim_start_matches('.'))
             .or_else(|| registry.lookup_constant(name)),
-        Expr::ProcCall { name, .. } => registry
-            .lookup_script_by_trigger("proc", name)
-            .or_else(|| registry.lookup_script_by_trigger("clientscript", name)),
+        Expr::ProcCall { name, .. } => registry.lookup_script_by_trigger("proc", name),
         Expr::Calc(value) | Expr::BinaryOp { lhs: value, .. } => {
             return expression_types(value, registry, locals);
         }
@@ -182,6 +180,24 @@ pub(crate) fn command_parameters(
             0
         };
         params = hook_types(signature, triggers, explicit);
+        // Both script reference types use 'i' on the wire. Keep the callback's
+        // declared trigger for those integer slots.
+        if let Some(Expr::Identifier(target)) =
+            args.get(usize::from(registry.component_first_command(name)))
+            && let Some(SymbolKind::Script { param_types, .. }) = registry
+                .lookup_script_by_trigger("clientscript", target)
+                .map(|symbol| &symbol.kind)
+        {
+            let slots = params[1..]
+                .iter_mut()
+                .take(signature.trim_end_matches('Y').chars().count())
+                .filter(|ty| stack(**ty) == 0);
+            for (slot, &ty) in slots.zip(param_types.iter().filter(|ty| stack(**ty) == 0)) {
+                if matches!(ty, Type::Proc | Type::ClientScript) {
+                    *slot = ty;
+                }
+            }
+        }
         if registry.component_first_command(name) {
             params.rotate_right(1);
         }
@@ -195,9 +211,7 @@ pub fn proc_hints(
     args: &[Expr],
     locals: &SymbolTable,
 ) -> Vec<Option<Type>> {
-    let symbol = registry
-        .lookup_script_by_trigger("proc", name)
-        .or_else(|| registry.lookup_script_by_trigger("clientscript", name));
+    let symbol = registry.lookup_script_by_trigger("proc", name);
     let Some(SymbolKind::Script {
         trigger,
         param_types,

@@ -642,8 +642,6 @@ pub(super) fn references(
                     scripts = [
                         (Scope::Client, "clientscript"),
                         (Scope::Global, "clientscript"),
-                        (Scope::Client, "proc"),
-                        (Scope::Global, "proc"),
                     ]
                     .into_iter()
                     .map(|(scope, trigger)| index::key(scope, trigger, name))

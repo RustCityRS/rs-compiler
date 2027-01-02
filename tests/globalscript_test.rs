@@ -174,7 +174,6 @@ fn server_callbacks_load_named_clientscript_signatures() {
         r#"[proc,rune_entry]
 runclientscript("refresh()");
 runclientscript("inventory(1, \"Remove\")");
-.runclientscript("named_proc(\"name\")");
 "#,
     );
     let dir = project.0.join("scripts/runescript");
@@ -183,6 +182,15 @@ runclientscript("inventory(1, \"Remove\")");
     let low_memory =
         runec::compile_memory_with_options(&dir, Some(&pack), false, false, true).unwrap();
     assert_eq!(normal, low_memory);
+
+    project.write(
+        "scripts/runescript/main.rs2",
+        r#"[proc,rune_entry]
+.runclientscript("named_proc(\"name\")");
+"#,
+    );
+    assert!(!project.rune(false));
+    assert!(!project.rune(true));
 
     project.write(
         "scripts/runescript/main.rs2",

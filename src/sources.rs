@@ -542,13 +542,7 @@ impl Visibility {
         ))
     }
 
-    pub(crate) fn typed(
-        &self,
-        path: &Path,
-        name: &str,
-        ty: Type,
-        registry: &SymbolRegistry,
-    ) -> Option<String> {
+    pub(crate) fn typed(&self, path: &Path, name: &str, ty: Type) -> Option<String> {
         if let Some(kind) = config_kind(ty) {
             let normalized;
             let name = if !matches!(ty, Type::Varp | Type::VarpBit | Type::Varn | Type::Vars) {
@@ -561,6 +555,7 @@ impl Visibility {
         }
         match ty {
             Type::Proc
+            | Type::ClientScript
             | Type::Label
             | Type::Queue
             | Type::Timer
@@ -568,19 +563,6 @@ impl Visibility {
             | Type::Walktrigger
             | Type::ControllerQueue
             | Type::NpcQueue => self.check(path, ty.name(), name, true),
-            Type::ClientScript => self.check(
-                path,
-                if registry
-                    .lookup_script_by_trigger("clientscript", name)
-                    .is_some()
-                {
-                    "clientscript"
-                } else {
-                    "proc"
-                },
-                name,
-                true,
-            ),
             _ => None,
         }
     }
@@ -636,12 +618,12 @@ impl Visibility {
                 }
             }),
             Expr::IntLiteral(id) => self.numeric(path, *id, hint?),
-            Expr::StringLiteral(name) => self.typed(path, name, hint?, registry),
+            Expr::StringLiteral(name) => self.typed(path, name, hint?),
             Expr::Identifier(name) => {
                 if let Some(ty) = hint
                     && registry.lookup_reference(name, ty).is_some()
                 {
-                    return self.typed(path, name, ty, registry);
+                    return self.typed(path, name, ty);
                 }
                 if registry.lookup_constant(name).is_some() {
                     self.reference(path, &Expr::ConstantVar(name.clone(), 0), hint, registry)
@@ -650,7 +632,7 @@ impl Visibility {
                         || hint == Some(Type::Param)
                         || !registry.type_chars.contains_key(name))
                 {
-                    self.typed(path, name, entity.const_type, registry)
+                    self.typed(path, name, entity.const_type)
                 } else if registry
                     .lookup_command(name.trim_start_matches('.'))
                     .is_some()
@@ -658,23 +640,10 @@ impl Visibility {
                 {
                     None
                 } else {
-                    self.typed(path, name, hint?, registry)
+                    self.typed(path, name, hint?)
                 }
             }
-            Expr::ProcCall { name, .. } => self.check(
-                path,
-                if registry.lookup_script_by_trigger("proc", name).is_none()
-                    && registry
-                        .lookup_script_by_trigger("clientscript", name)
-                        .is_some()
-                {
-                    "clientscript"
-                } else {
-                    "proc"
-                },
-                name,
-                true,
-            ),
+            Expr::ProcCall { name, .. } => self.check(path, "proc", name, true),
             Expr::JumpCall { name, .. } => self.check(path, "label", name, true),
             Expr::BinaryOp {
                 op: crate::parser::BinOp::Add,
@@ -686,12 +655,7 @@ impl Visibility {
                 {
                     let name = format!("{left}+{right}");
                     if let Some(entity) = registry.lookup_entity_id(&name) {
-                        return self.typed(
-                            path,
-                            &name,
-                            hint.unwrap_or(entity.const_type),
-                            registry,
-                        );
+                        return self.typed(path, &name, hint.unwrap_or(entity.const_type));
                     }
                 }
                 None

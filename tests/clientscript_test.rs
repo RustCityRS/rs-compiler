@@ -109,6 +109,20 @@ fn nested_sources_load_engine_and_constants_from_the_source_directory() {
     assert_ne!(original[&7], edited[&7]);
     assert_eq!(original[&8], edited[&8]);
     assert_ne!(original[&12], edited[&12]);
+    let path = pack.join("clientscript.pack");
+    for invalid in [
+        "7=[clientscript,math_answer]\n8=[clientscript,demo_open]\n",
+        "7=[proc,math_answer]\n8=[proc,demo_open]\n",
+        "7=[proc,math_answer]\n8=[clientscript,demo_open]\n12=[clientscript,other]\n",
+        "7=math_answer\n8=[clientscript,demo_open]\n",
+    ] {
+        fs::write(&path, invalid).unwrap();
+        assert!(
+            clientscript::compile_directory(&source, &pack).is_err(),
+            "{invalid}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+    }
     for (path, _) in files {
         fs::remove_file(root.join(path)).unwrap();
     }

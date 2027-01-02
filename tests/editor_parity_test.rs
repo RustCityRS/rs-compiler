@@ -118,11 +118,11 @@ fn transmit_lists_keep_outer_and_callback_hints_separate() {
             {"name":"varc_wrong","id":192,"type":"int","category":"varp","scope":"client"}
         ],
         "scriptIds":[
-            {"trigger":"proc","name":"clientscript_1465","id":1465},
+            {"trigger":"clientscript","name":"clientscript_1465","id":1465},
             {"trigger":"clientscript","name":"callback","id":1466}
         ],
         "sources":[{"uri":"mem:callbacks","languageId":"cs2","text":
-            "[proc,clientscript_1465]\n[clientscript,callback](int $count, int $limit)\n"}]
+            "[clientscript,clientscript_1465]\n[clientscript,callback](int $count, int $limit)\n"}]
     })).unwrap();
     for empty in ["()", ""] {
         let text = format!(
@@ -172,7 +172,7 @@ fn client_hooks_check_the_callback_declaration_instead_of_its_id_alias() {
             {"name":"cc_setonvarctransmit","opcode":1407,"params":["clientscript","string"],"kind":"hook"}
         ],
         "scriptIds":[
-            {"trigger":"proc","name":"clientscript_1472","id":1472},
+            {"trigger":"clientscript","name":"clientscript_1472","id":1472},
             {"trigger":"clientscript","name":"caller","id":1473}
         ]
     })).unwrap();
@@ -180,7 +180,7 @@ fn client_hooks_check_the_callback_declaration_instead_of_its_id_alias() {
         "mem:callback",
         Scope::Client,
         1,
-        "[proc,clientscript_1472]\n",
+        "[clientscript,clientscript_1472]\n",
     );
     let text = "[clientscript,caller]\ncc_setonvarctransmit(\"clientscript_1472(){190}\");\n";
     let caller = project.open("mem:caller", Scope::Client, 1, text);
@@ -199,7 +199,12 @@ fn client_hooks_check_the_callback_declaration_instead_of_its_id_alias() {
     );
 
     project.close(callback);
-    project.open("mem:server", Scope::Rune, 1, "[proc,clientscript_1472]\n");
+    project.open(
+        "mem:server",
+        Scope::Rune,
+        1,
+        "[clientscript,clientscript_1472]\n",
+    );
     let analysis = project.analyze();
     assert!(
         analysis
@@ -213,7 +218,7 @@ fn client_hooks_check_the_callback_declaration_instead_of_its_id_alias() {
 }
 
 #[test]
-fn server_callbacks_import_decompiled_client_procs_and_refresh_their_signatures() {
+fn server_callbacks_import_clientscripts_and_refresh_their_signatures() {
     let mut project = project_from_json(&json!({
         "target":"rune",
         "commands":[
@@ -226,7 +231,7 @@ fn server_callbacks_import_decompiled_client_procs_and_refresh_their_signatures(
         "mem:client",
         Scope::Client,
         1,
-        "[proc,clientscript_3218](string $name)\n",
+        "[clientscript,clientscript_3218](string $name)\n[proc,clientscript_3219](string $name)\n",
     );
     let text = "[proc,caller]\n.runclientscript(\"clientscript_3218(\\\"name\\\")\");\n";
     let caller = project.open("mem:caller", Scope::Rune, 1, text);
@@ -244,11 +249,17 @@ fn server_callbacks_import_decompiled_client_procs_and_refresh_their_signatures(
             .iter()
             .any(|item| item.label == "clientscript_3218")
     );
+    assert!(
+        !project
+            .completions(caller, callback + 8, 20)
+            .iter()
+            .any(|item| item.label == "clientscript_3219")
+    );
     project
         .update(
             client,
             2,
-            "[proc,clientscript_3218](int $component, string $name)\n",
+            "[clientscript,clientscript_3218](int $component, string $name)\n",
         )
         .unwrap();
     let analysis = project.analyze();

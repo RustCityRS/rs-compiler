@@ -94,7 +94,6 @@ fn wire_proc_hints(
 ) -> Vec<Option<Type>> {
     let parameters = registry
         .lookup_script_by_trigger("proc", name)
-        .or_else(|| registry.lookup_script_by_trigger("clientscript", name))
         .and_then(|symbol| match &symbol.kind {
             SymbolKind::Script { param_types, .. } => Some(param_types.as_slice()),
             _ => None,
@@ -600,17 +599,8 @@ impl Inference<'_> {
                         .and_then(|index| args.get(index))
                     && let Expr::StringLiteral(signature) = signature
                 {
-                    let key = self
-                        .scopes
-                        .contains_key(&format!("clientscript:{target}"))
-                        .then(|| format!("clientscript:{target}"))
-                        .or_else(|| {
-                            self.scopes
-                                .contains_key(&format!("proc:{target}"))
-                                .then(|| format!("proc:{target}"))
-                        });
-                    if let Some(key) = key {
-                        let callee = self.scopes[&key].clone();
+                    let key = format!("clientscript:{target}");
+                    if let Some(callee) = self.scopes.get(&key).cloned() {
                         let types: Vec<_> = signature
                             .trim_end_matches('Y')
                             .chars()
@@ -699,11 +689,7 @@ impl Inference<'_> {
                     .collect()
             }
             Expr::ProcCall { name, args, .. } => {
-                let key = if self.scopes.contains_key(&format!("proc:{name}")) {
-                    format!("proc:{name}")
-                } else {
-                    format!("clientscript:{name}")
-                };
+                let key = format!("proc:{name}");
                 let callee = self.scopes.get(&key).cloned();
                 let hints = wire_proc_hints(self.registry, name, args, &scope.symbols);
                 let values: Vec<_> = args

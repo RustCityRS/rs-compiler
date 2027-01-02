@@ -127,6 +127,10 @@ fn client_event_signatures_and_subjects_are_checked_in_both_paths() {
         ),
         ("[loadloc,_](int $x)\nreturn;", "expected to accept ()"),
         (
+            "[clientscript,callback]()(int)\nreturn(1);",
+            "not allowed to return values",
+        ),
+        (
             "[loadnpc,_]()(int)\nreturn(1);",
             "not allowed to return values",
         ),
