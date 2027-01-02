@@ -208,6 +208,36 @@ fn overloaded_types_and_trigger_subjects_are_contextual() {
 }
 
 #[test]
+fn enum_type_arguments_are_contextual() {
+    let mut project = project();
+    let text = "[proc,test]\n\
+        if_sethide(enum(int, component, enum_3555, $int3), $boolean1);\n\
+        if_sethide(enum(int, component, enum_3554, $int3), $boolean2);\n\
+        enum(obj, /* value */ npc_uid, enum_1, npc_uid);\n\
+        ~enum(npc_uid, $component);\n";
+    let doc = project.open("mem:test", Scope::Client, 1, text);
+    let tokens = project.semantic_tokens(doc);
+    ordered(text, &tokens);
+    let kinds = |name: &str| {
+        tokens
+            .iter()
+            .filter(|token| &text[token.range.clone()] == name)
+            .map(|token| token.kind)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(kinds("int"), [TokenKind::Type; 2]);
+    assert_eq!(kinds("component"), [TokenKind::Type; 2]);
+    assert_eq!(kinds("obj"), [TokenKind::Type]);
+    assert_eq!(at(text, &tokens, "enum").kind, TokenKind::Function);
+    assert_eq!(at(text, &tokens, "$int3").kind, TokenKind::Variable);
+    assert_eq!(at(text, &tokens, "$boolean1").kind, TokenKind::Variable);
+    assert_eq!(
+        kinds("npc_uid"),
+        [TokenKind::Type, TokenKind::Function, TokenKind::Function]
+    );
+}
+
+#[test]
 fn interpolated_strings_have_tags_nested_code_and_no_overlaps() {
     let mut project = project();
     let text = r#"[proc,test](int $value)

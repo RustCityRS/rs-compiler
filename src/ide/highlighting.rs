@@ -310,7 +310,8 @@ fn code(
             Kind::Identifier | Kind::Trigger | Kind::Command => {
                 if Type::from_name(name).is_some()
                     && (type_position
-                        || matches!(name, "int" | "string" | "long" | "char" | "boolean"))
+                        || matches!(name, "int" | "string" | "long" | "char" | "boolean")
+                        || index.type_arguments.contains(&(document.id, span.start)))
                 {
                     TokenKind::Type
                 } else {

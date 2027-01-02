@@ -185,6 +185,7 @@ pub(crate) struct Index {
     symbols: Vec<Symbol>,
     entities: Vec<Symbol>,
     references: Vec<Reference>,
+    type_arguments: HashSet<(SourceId, usize)>,
     compounds: HashSet<String>,
     hooks: HashMap<SourceId, Vec<hooks::Hook>>,
 }

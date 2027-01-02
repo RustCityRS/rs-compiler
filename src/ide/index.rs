@@ -2,6 +2,7 @@ use super::{
     Configs, Index, Location, Reference, Symbol, SymbolKind, annotations, config, context, fields,
     highlighting, hooks,
 };
+use crate::arguments::is_type_argument;
 use crate::clientscript::triggers;
 use crate::lexer::Lexer;
 use crate::parallel_map_balanced;
@@ -780,7 +781,7 @@ impl Index {
             }
         };
         let found = parallel_map_balanced(&documents, |document| {
-            let mut out = (Vec::new(), Vec::new());
+            let mut out = (Vec::new(), Vec::new(), Vec::new());
             if document.config.is_some() {
                 return out;
             }
@@ -869,16 +870,23 @@ impl Index {
                 })
                 .collect::<Vec<_>>();
             let contextual = context::expected_types(&significant, &bindings);
-            let mut calls: Vec<(Option<usize>, usize)> = Vec::new();
+            let mut calls = Vec::new();
             let mut previous_symbol = None;
             for (i, (token, range)) in significant.iter().enumerate() {
                 match token.kind {
                     Kind::LParen => {
-                        calls.push((previous_symbol, 0));
+                        let command = i.checked_sub(1).filter(|&j| {
+                            j == 0
+                                || !matches!(
+                                    significant[j - 1].0.kind,
+                                    Kind::ScriptCall | Kind::JumpCall
+                                )
+                        });
+                        calls.push((previous_symbol, 0, command));
                         previous_symbol = None;
                     }
                     Kind::LBrace | Kind::LBracket => {
-                        calls.push((None, 0));
+                        calls.push((None, 0, None));
                         previous_symbol = None;
                     }
                     Kind::RParen | Kind::RBrace | Kind::RBracket => {
@@ -886,7 +894,7 @@ impl Index {
                         previous_symbol = None;
                     }
                     Kind::Comma => {
-                        if let Some((_, argument)) = calls.last_mut() {
+                        if let Some((_, argument, _)) = calls.last_mut() {
                             *argument += 1;
                         }
                         previous_symbol = None;
@@ -907,6 +915,18 @@ impl Index {
                     continue;
                 }
                 let previous = i.checked_sub(1).map(|j| significant[j].0.kind);
+                if matches!(previous, Some(Kind::LParen | Kind::Comma))
+                    && let Some(&(_, argument, Some(command))) = calls.last()
+                    && is_type_argument(registry, &significant[command].0.value, argument)
+                    && Type::from_name(&token.value).is_some()
+                    && significant.get(i + 1).is_none_or(|(next, _)| {
+                        matches!(next.kind, Kind::Comma | Kind::RParen | Kind::EndOfFile)
+                    })
+                {
+                    out.2.push(range.start);
+                    previous_symbol = None;
+                    continue;
+                }
                 let callback = hook_callback(range);
                 let transmit_kind = document_hooks
                     .iter()
@@ -928,7 +948,7 @@ impl Index {
                     None
                 } else {
                     contextual[i].or_else(|| {
-                        calls.last().and_then(|(symbol, argument)| {
+                        calls.last().and_then(|(symbol, argument, _)| {
                             symbol.and_then(|symbol| {
                                 parameters(symbol).get(*argument).map(|(_, ty)| *ty)
                             })
@@ -1061,7 +1081,9 @@ impl Index {
         });
         let mut entities = Vec::new();
         let mut entity_keys: HashMap<String, usize> = HashMap::new();
-        for (document, (resolved, found)) in documents.iter().zip(found) {
+        let mut type_arguments = HashSet::new();
+        for (document, (resolved, found, types)) in documents.iter().zip(found) {
+            type_arguments.extend(types.into_iter().map(|start| (document.id, start)));
             references.extend(resolved);
             for Found {
                 range,
@@ -1156,6 +1178,7 @@ impl Index {
             symbols,
             entities,
             references,
+            type_arguments,
             compounds,
             hooks,
         }
